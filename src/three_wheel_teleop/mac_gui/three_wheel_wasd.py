@@ -31,7 +31,7 @@ class TeleopApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("3륜 차량 + 액티브 서스펜션 통합 테스트 조종기 (Jetson: minseong)")
-        self.root.geometry("720x885")
+        self.root.geometry("720x915")
         self.root.resizable(False, False)
 
         self.proc = None
@@ -61,6 +61,7 @@ class TeleopApp:
         self.tilt_sub_var = tk.StringVar(value="IMU Roll(앞뒤)= -  |  수평 기준= -  |  IMU Pitch(좌우)= -")
         self.susp_phase_var = tk.StringVar(value="서스펜션 상태: 대기 중")
         self.susp_tel_var = tk.StringVar(value="액추에이터: 연결 전")
+        self.susp_pid_var = tk.StringVar(value="적용 PID (읽기전용): Jetson 저장값 확인 중...")
         self.susp_err_var = tk.StringVar(value="")
 
         self.motor_vars = {
@@ -77,6 +78,7 @@ class TeleopApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(50, self._tick_tx)
         self.root.after(50, self._tick_rx)
+        self._fetch_saved_pid_config()
 
     def _build_ui(self):
         pad = {"padx": 12, "pady": 5}
@@ -158,6 +160,7 @@ class TeleopApp:
         susp.pack(fill="x", **pad)
         ttk.Label(susp, textvariable=self.susp_phase_var, font=("AppleGothic", 11, "bold")).pack(anchor="w", padx=8, pady=(4, 2))
         ttk.Label(susp, textvariable=self.susp_tel_var, font=("Menlo", 11)).pack(anchor="w", padx=8, pady=2)
+        ttk.Label(susp, textvariable=self.susp_pid_var, font=("Menlo", 10, "bold"), foreground="#1565c0").pack(anchor="w", padx=8, pady=(0, 2))
         ttk.Label(susp, textvariable=self.susp_err_var, foreground="#c62828", font=("AppleGothic", 10, "bold")).pack(anchor="w", padx=8)
 
         susp_spd_row = ttk.Frame(susp)
@@ -546,8 +549,47 @@ class TeleopApp:
             board_str = "액추에이터: 연결 대기 중"
         self.susp_tel_var.set(board_str)
 
+        pid_gains = s.get("pid_gains")
+        if isinstance(pid_gains, dict):
+            self.susp_pid_var.set(self._format_pid_text(pid_gains, source="실시간 적용중"))
+
         cal_err = s.get("calibration_error") or s.get("stop_reason") or ""
         self.susp_err_var.set(cal_err)
+
+    def _format_pid_text(self, gains: dict, source: str = "저장값") -> str:
+        kp = float(gains.get("kp", 20.0))
+        ki = float(gains.get("ki", 0.0))
+        kd = float(gains.get("kd", 3.0))
+        db = float(gains.get("deadband", 0.2))
+        return f"적용 PID ({source}·읽기전용): P={kp:.2f}  |  I={ki:.2f}  |  D={kd:.2f}  |  Deadband={db:.2f}°"
+
+    def _fetch_saved_pid_config(self):
+        def worker():
+            try:
+                res = subprocess.run(
+                    [
+                        "ssh",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ConnectTimeout=3",
+                        SSH_HOST,
+                        "cat ~/three_wheel_teleop_20261127/suspension/pid_config.json 2>/dev/null || echo '{}'",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    data = json.loads(res.stdout.strip())
+                    if isinstance(data, dict) and data:
+                        self.rx_queue.put({"type": "pid_config_saved", "gains": data, "default": False})
+                    else:
+                        self.rx_queue.put({"type": "pid_config_saved", "gains": {"kp": 20.0, "ki": 0.0, "kd": 3.0, "deadband": 0.2}, "default": True})
+            except Exception:
+                self.rx_queue.put({"type": "pid_config_saved", "gains": None, "default": False})
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _tick_rx(self):
         while True:
@@ -556,7 +598,15 @@ class TeleopApp:
             except queue.Empty:
                 break
             mtype = msg.get("type")
-            if mtype == "ready":
+            if mtype == "pid_config_saved":
+                if not self.running:
+                    gains = msg.get("gains")
+                    if isinstance(gains, dict):
+                        src = "기본값" if msg.get("default") else "Jetson 저장값"
+                        self.susp_pid_var.set(self._format_pid_text(gains, source=src))
+                    else:
+                        self.susp_pid_var.set("적용 PID (읽기전용): 연결 시 Jetson 보드값 표시")
+            elif mtype == "ready":
                 self.status_var.set("활성화 완료! W/S 전후진 · A/D 조향 · C 직진복귀 · Space 정지")
                 self._send_susp_speed_if_needed(force=True)
             elif mtype == "flash_done":
