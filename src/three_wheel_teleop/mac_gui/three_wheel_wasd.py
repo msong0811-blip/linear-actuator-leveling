@@ -551,17 +551,22 @@ class TeleopApp:
 
         pid_gains = s.get("pid_gains")
         if isinstance(pid_gains, dict):
-            self.susp_pid_var.set(self._format_pid_text(pid_gains, source="실시간 적용중"))
+            self.susp_pid_var.set(self._format_pid_text(pid_gains, source="실시간 적용중", gs_scale=s.get("gs_scale")))
 
         cal_err = s.get("calibration_error") or s.get("stop_reason") or ""
         self.susp_err_var.set(cal_err)
 
-    def _format_pid_text(self, gains: dict, source: str = "저장값") -> str:
+    def _format_pid_text(self, gains: dict, source: str = "저장값", gs_scale=None) -> str:
         kp = float(gains.get("kp", 20.0))
         ki = float(gains.get("ki", 0.0))
         kd = float(gains.get("kd", 3.0))
         db = float(gains.get("deadband", 0.2))
-        return f"적용 PID ({source}·읽기전용): P={kp:.2f}  |  I={ki:.2f}  |  D={kd:.2f}  |  Deadband={db:.2f}°"
+        gs_txt = ""
+        if gains.get("gs_enabled"):
+            k_ref = float(gains.get("gs_k_ref", 0.18))
+            sc_txt = f", ×{float(gs_scale):.2f}" if isinstance(gs_scale, (int, float)) else ""
+            gs_txt = f"  |  GS=ON(k'={k_ref:.3f}{sc_txt})"
+        return f"적용 PID ({source}·읽기전용): P={kp:.2f}  |  I={ki:.2f}  |  D={kd:.2f}  |  DB={db:.2f}°{gs_txt}"
 
     def _fetch_saved_pid_config(self):
         def worker():

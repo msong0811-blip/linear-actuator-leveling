@@ -32,20 +32,33 @@ user_max_speed_mm_s = max(5.0, min(60.0, float(user_max_speed_mm_s)))
 
 
 def clamp_pid(raw, fallback=None):
-    base = dict(fallback or {'kp': 20.0, 'ki': 0.0, 'kd': 3.0, 'deadband': 0.2})
+    base = dict(fallback or {
+        'kp': 20.0,
+        'ki': 0.0,
+        'kd': 3.0,
+        'deadband': 0.2,
+        'gs_enabled': False,
+        'gs_k_ref': 0.18,
+        'gs_slope': 0.0,
+        'gs_pos_ref': 0.0,
+    })
     if not isinstance(raw, dict):
         return base
-    def num(key, lo, hi, default):
+    def num(key, lo, hi, default, decimals=4):
         v = raw.get(key, default)
         f = float(v)
         if not math.isfinite(f):
             raise ValueError(key)
-        return round(max(lo, min(hi, f)), 4)
+        return round(max(lo, min(hi, f)), decimals)
     return {
         'kp': num('kp', 0.0, 80.0, base['kp']),
         'ki': num('ki', 0.0, 30.0, base['ki']),
         'kd': num('kd', 0.0, 20.0, base['kd']),
         'deadband': num('deadband', 0.05, 1.0, base['deadband']),
+        'gs_enabled': bool(raw.get('gs_enabled', base.get('gs_enabled', False))),
+        'gs_k_ref': num('gs_k_ref', 0.05, 0.50, base.get('gs_k_ref', 0.18), decimals=4),
+        'gs_slope': num('gs_slope', -0.01, 0.01, base.get('gs_slope', 0.0), decimals=6),
+        'gs_pos_ref': num('gs_pos_ref', -45.0, 35.0, base.get('gs_pos_ref', 0.0), decimals=2),
     }
 
 
@@ -79,6 +92,7 @@ state = {
     'target_tilt_deg': target_tilt_deg,
     'pid_gains': dict(pid_cfg),
     'pid_terms': {'p': 0.0, 'i': 0.0, 'd': 0.0},
+    'gs_scale': 1.0,
 }
 
 mot = sensor = None
@@ -269,6 +283,10 @@ try:
         kd=pid_cfg['kd'],
         deadband=pid_cfg['deadband'],
         fast_max_speed=min(user_max_speed_mm_s, fw_max_hz / 160.0),
+        gs_enabled=pid_cfg['gs_enabled'],
+        gs_k_ref=pid_cfg['gs_k_ref'],
+        gs_slope=pid_cfg['gs_slope'],
+        gs_pos_ref=pid_cfg['gs_pos_ref'],
     )
     last = time.monotonic()
     pending = False
@@ -369,6 +387,10 @@ try:
                             kd=pid_cfg['kd'],
                             deadband=pid_cfg['deadband'],
                             fast_max_speed=min(user_max_speed_mm_s, fw_max_hz / 160.0),
+                            gs_enabled=pid_cfg['gs_enabled'],
+                            gs_k_ref=pid_cfg['gs_k_ref'],
+                            gs_slope=pid_cfg['gs_slope'],
+                            gs_pos_ref=pid_cfg['gs_pos_ref'],
                         )
                         last = now
                         start = now
@@ -384,6 +406,7 @@ try:
                             target_tilt_deg=0.0,
                             pid_gains=dict(pid_cfg),
                             pid_terms={'p': 0.0, 'i': 0.0, 'd': 0.0},
+                            gs_scale=1.0,
                             duration_seconds=600,
                             elapsed_seconds=0,
                         )
@@ -411,6 +434,10 @@ try:
                 control.ki = pid_cfg['ki']
                 control.kd = pid_cfg['kd']
                 control.deadband = pid_cfg['deadband']
+                control.gs_enabled = pid_cfg['gs_enabled']
+                control.gs_k_ref = pid_cfg['gs_k_ref']
+                control.gs_slope = pid_cfg['gs_slope']
+                control.gs_pos_ref = pid_cfg['gs_pos_ref']
                 if pdata.get('reset_i') or pid_cfg['ki'] == 0.0:
                     control.integral = 0.0
                     control.last_i = 0.0
@@ -466,6 +493,7 @@ try:
             filtered_rate_deg_s=rate,
             requested_velocity_mm_s=v,
             pid_terms={'p': round(control.last_p, 2), 'i': round(control.last_i, 2), 'd': round(control.last_d, 2)},
+            gs_scale=round(control.last_gs_scale, 3),
             elapsed_seconds=round(now - start, 1),
         )
 

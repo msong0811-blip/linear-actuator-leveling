@@ -371,6 +371,7 @@ def analyze_position_nonlinearity(segments: list[dict]) -> dict:
         "count": len(valid),
         "pos_min": round(pos_min, 2),
         "pos_max": round(pos_max, 2),
+        "pos_mean": round(x_mean, 2),
         "k_mean": round(k_mean, 4),
         "k_min": round(k_min, 4),
         "k_max": round(k_max, 4),
@@ -515,6 +516,12 @@ class SuspensionPidTunerApp:
             self.pid_live_vars[key] = tk.StringVar(value=f"보드: {default:.2f}")
 
         self.auto_apply_var = tk.BooleanVar(value=True)
+        self.gs_enabled_var = tk.BooleanVar(value=False)
+        self.gs_k_ref_var = tk.DoubleVar(value=0.18)
+        self.gs_slope_var = tk.DoubleVar(value=0.0)
+        self.gs_pos_ref_var = tk.DoubleVar(value=0.0)
+        self.gs_info_var = tk.StringVar(value="비선형 보정(GS): OFF — '위치별 감도(k') 측정' 또는 '최근 측정값 불러오기' 사용")
+        self.latest_gs_scale = 1.0
         self.window_sec_var = tk.DoubleVar(value=15.0)
         self.target_entry_var = tk.StringVar(value="0.0")
         self._updating_pid_widgets = False
@@ -687,6 +694,12 @@ class SuspensionPidTunerApp:
         ttk.Button(pid_btn2, text="기본(20/0/3)", command=lambda: self._apply_preset(20.0, 0.0, 3.0, 0.20)).pack(side="left", padx=2)
         ttk.Button(pid_btn2, text="강화(28/2/3.5)", command=lambda: self._apply_preset(28.0, 2.0, 3.5, 0.15)).pack(side="left", padx=2)
         ttk.Button(pid_btn2, text="완만(15/0/4)", command=lambda: self._apply_preset(15.0, 0.0, 4.0, 0.20)).pack(side="left", padx=2)
+
+        gs_row = ttk.Frame(pid_box)
+        gs_row.pack(fill="x", padx=8, pady=(2, 1))
+        ttk.Checkbutton(gs_row, text="위치 비선형 보정(Gain Scheduling) 적용", variable=self.gs_enabled_var, command=self._on_gs_toggle).pack(side="left", padx=(0, 8))
+        ttk.Button(gs_row, text="최근 측정값 불러오기", command=self._load_latest_nonlinearity).pack(side="left")
+        ttk.Label(pid_box, textvariable=self.gs_info_var, foreground="#6a1b9a", font=("AppleGothic", 9, "bold"), wraplength=415).pack(anchor="w", padx=8, pady=(0, 2))
 
         ttk.Label(pid_box, textvariable=self.save_note_var, foreground="#2e7d32", font=("AppleGothic", 9, "bold")).pack(anchor="w", padx=8, pady=(0, 4))
 
@@ -922,29 +935,109 @@ class SuspensionPidTunerApp:
         finally:
             self._updating_pid_widgets = False
 
+    def _set_gs_widgets(self, cfg: dict):
+        if not isinstance(cfg, dict):
+            return
+        if "gs_enabled" in cfg:
+            self.gs_enabled_var.set(bool(cfg.get("gs_enabled", False)))
+        if "gs_k_ref" in cfg:
+            self.gs_k_ref_var.set(max(0.05, min(0.50, float(cfg.get("gs_k_ref", 0.18)))))
+        if "gs_slope" in cfg:
+            self.gs_slope_var.set(max(-0.01, min(0.01, float(cfg.get("gs_slope", 0.0)))))
+        if "gs_pos_ref" in cfg:
+            self.gs_pos_ref_var.set(max(-45.0, min(35.0, float(cfg.get("gs_pos_ref", 0.0)))))
+        self._update_gs_info_label()
+
+    def _current_gs_dict(self) -> dict:
+        return {
+            "gs_enabled": bool(self.gs_enabled_var.get()),
+            "gs_k_ref": round(max(0.05, min(0.50, float(self.gs_k_ref_var.get()))), 4),
+            "gs_slope": round(max(-0.01, min(0.01, float(self.gs_slope_var.get()))), 6),
+            "gs_pos_ref": round(max(-45.0, min(35.0, float(self.gs_pos_ref_var.get()))), 2),
+        }
+
+    def _update_gs_info_label(self):
+        gs = self._current_gs_dict()
+        if gs["gs_enabled"]:
+            pct_10 = (gs["gs_slope"] * 10.0 / max(1e-6, gs["gs_k_ref"])) * 100.0
+            scale_txt = f" | 실시간 배율 ×{self.latest_gs_scale:.2f}" if self.running else ""
+            self.gs_info_var.set(
+                f"GS ON: 기준 k'={gs['gs_k_ref']:.4f}°/mm @ {gs['gs_pos_ref']:+.1f}mm (변화 {pct_10:+.1f}%/10mm){scale_txt}"
+            )
+        else:
+            if abs(gs["gs_slope"]) > 1e-6:
+                pct_10 = (gs["gs_slope"] * 10.0 / max(1e-6, gs["gs_k_ref"])) * 100.0
+                self.gs_info_var.set(
+                    f"GS OFF (준비됨: k'={gs['gs_k_ref']:.4f}°/mm @ {gs['gs_pos_ref']:+.1f}mm, {pct_10:+.1f}%/10mm — 체크 시 적용)"
+                )
+            else:
+                self.gs_info_var.set("비선형 보정(GS): OFF — '위치별 감도(k') 측정' 또는 '최근 측정값 불러오기' 사용")
+
+    def _on_gs_toggle(self):
+        self._update_gs_info_label()
+        if self.running:
+            self.send_pid(save=False)
+
+    def _apply_nonlinearity_to_gs(self, res: dict, apply_live: bool = True, enable: bool = True):
+        if not isinstance(res, dict) or not res.get("valid"):
+            return False
+        k_mean = float(res["k_mean"])
+        slope = float(res.get("slope_per_mm", 0.0))
+        segs = res.get("segments") or []
+        pos_mean = res.get("pos_mean")
+        if pos_mean is None:
+            pos_mean = (sum(float(s["pos_mid"]) for s in segs) / len(segs)) if segs else 0.0
+        self._set_gs_widgets({
+            "gs_enabled": bool(enable),
+            "gs_k_ref": k_mean,
+            "gs_slope": slope,
+            "gs_pos_ref": float(pos_mean),
+        })
+        if apply_live and self.running:
+            self.send_pid(save=False)
+        return True
+
+    def _load_latest_nonlinearity(self):
+        files = sorted(LOG_DIR.glob("nonlinearity_*.json"), reverse=True) if LOG_DIR.exists() else []
+        for path in files:
+            try:
+                res = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if self._apply_nonlinearity_to_gs(res, apply_live=True, enable=True):
+                self.measured_nonlinearity = res
+                self._append_ai_log(
+                    f"=== 최근 감도 파일 적용({path.name}): k_ref={res['k_mean']:.4f}°/mm @ {self.gs_pos_ref_var.get():+.1f}mm, 기울기={res['slope_pct_per_10mm']:+.1f}%/10mm → GS ON ==="
+                )
+                return
+        self.save_note_var.set("저장된 위치별 감도 측정 파일(nonlinearity_*.json)이 없습니다.")
+
     def _pull_board_pid(self):
         if hasattr(self, "_last_board_pid") and isinstance(self._last_board_pid, dict):
             self._set_pid_widgets(self._last_board_pid)
-            self.save_note_var.set("현재 보드의 PID 값을 슬라이더로 불러왔습니다.")
+            self._set_gs_widgets(self._last_board_pid)
+            self.save_note_var.set("현재 보드의 PID/GS 값을 슬라이더로 불러왔습니다.")
 
     def send_pid(self, save: bool = False, reset_i: bool = False):
         self._pid_debounce_id = None
         if not self.running:
             return
         payload = self._current_pid_dict()
+        payload.update(self._current_gs_dict())
         payload["type"] = "susp_pid"
         payload["save"] = bool(save)
         payload["reset_i"] = bool(reset_i)
         self._write_json(payload)
+        gs_tag = f", GS={'ON' if payload['gs_enabled'] else 'OFF'}"
         if save:
             self.save_note_var.set(
-                f"저장 완료 (pid_config.json): P={payload['kp']:.2f}, I={payload['ki']:.2f}, D={payload['kd']:.2f}, DB={payload['deadband']:.2f}°"
+                f"저장 완료 (pid_config.json): P={payload['kp']:.2f}, I={payload['ki']:.2f}, D={payload['kd']:.2f}, DB={payload['deadband']:.2f}°{gs_tag}"
             )
         elif reset_i:
             self.save_note_var.set("적분(I) 누적값을 0으로 초기화했습니다.")
         else:
             self.save_note_var.set(
-                f"테스트 반영됨(미저장): P={payload['kp']:.2f}, I={payload['ki']:.2f}, D={payload['kd']:.2f}, DB={payload['deadband']:.2f}°"
+                f"테스트 반영됨(미저장): P={payload['kp']:.2f}, I={payload['ki']:.2f}, D={payload['kd']:.2f}, DB={payload['deadband']:.2f}°{gs_tag}"
             )
 
     def _send_target_from_entry(self):
@@ -1195,6 +1288,14 @@ class SuspensionPidTunerApp:
             if not self._synced_initial_pid:
                 self._synced_initial_pid = True
                 self._set_pid_widgets(pid_gains)
+                self._set_gs_widgets(pid_gains)
+
+        gs_scale_raw = s.get("gs_scale")
+        if isinstance(gs_scale_raw, (int, float)):
+            new_gs = float(gs_scale_raw)
+            if abs(new_gs - self.latest_gs_scale) >= 0.005:
+                self.latest_gs_scale = new_gs
+                self._update_gs_info_label()
 
         imu = s.get("imu")
         board = s.get("board")
@@ -1217,11 +1318,13 @@ class SuspensionPidTunerApp:
             err = float(s.get("error_deg")) if s.get("error_deg") is not None else (tilt - target)
             pos_mm = (board.get("pos", 0) / 160.0) if isinstance(board, dict) else 0.0
 
+            gs_active = bool((pid_gains or {}).get("gs_enabled", self.gs_enabled_var.get()))
+            gs_str = f"  |  GS×{self.latest_gs_scale:.2f}" if gs_active else ""
             self.telemetry_main_var.set(
                 f"현재각: {tilt:+.2f}°  |  목표각: {target:+.2f}°  |  오차: {err:+.2f}°  |  각속도: {rate:+.2f}°/s"
             )
             self.telemetry_pid_var.set(
-                f"P={p_t:+.1f}  I={i_t:+.1f}  D={d_t:+.1f} mm/s  |  명령속도={vel:+.1f} mm/s  |  위치={pos_mm:+.2f} mm"
+                f"P={p_t:+.1f}  I={i_t:+.1f}  D={d_t:+.1f} mm/s  |  명령속도={vel:+.1f} mm/s  |  위치={pos_mm:+.2f} mm{gs_str}"
             )
 
             sample = {
@@ -1457,6 +1560,7 @@ class SuspensionPidTunerApp:
     def _apply_ai_pid_live(self, pid: dict[str, float], save: bool = False, reset_i: bool = True):
         self._set_pid_widgets(pid)
         payload = dict(pid)
+        payload.update(self._current_gs_dict())
         payload["type"] = "susp_pid"
         payload["save"] = bool(save)
         payload["reset_i"] = bool(reset_i)
@@ -2026,6 +2130,11 @@ class SuspensionPidTunerApp:
                 f"k'={z['k_mean']:.4f}°/mm (평균대비 {z['rel_pct']:+.1f}%, n={z['n']})"
             )
         self._append_ai_log(f"  판정: {res['recommendation']} | 저장: {csv_path.name}")
+        if self._apply_nonlinearity_to_gs(res, apply_live=True, enable=True):
+            self._append_ai_log(
+                f"  [GS 자동연결] 위치 비선형 보정 ON (기준 k'={self.gs_k_ref_var.get():.4f}°/mm @ {self.gs_pos_ref_var.get():+.1f}mm, "
+                f"기울기={res['slope_pct_per_10mm']:+.1f}%/10mm) → 실시간 테스트 반영 완료"
+            )
 
         if self.show_kscan_popup:
             self._show_nonlinearity_popup(res)

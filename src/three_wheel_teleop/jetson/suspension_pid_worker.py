@@ -152,6 +152,14 @@ def main():
                         "reset_i": bool(msg.get("reset_i", False)),
                         "save": bool(msg.get("save", True)),
                     }
+                    if "gs_enabled" in msg:
+                        payload["gs_enabled"] = bool(msg["gs_enabled"])
+                    if "gs_k_ref" in msg:
+                        payload["gs_k_ref"] = max(0.05, min(0.50, float(msg["gs_k_ref"])))
+                    if "gs_slope" in msg:
+                        payload["gs_slope"] = max(-0.01, min(0.01, float(msg["gs_slope"])))
+                    if "gs_pos_ref" in msg:
+                        payload["gs_pos_ref"] = max(-45.0, min(35.0, float(msg["gs_pos_ref"])))
                     write_susp_request("PID", payload)
                 elif mtype == "susp_target":
                     tgt = max(-3.5, min(3.5, float(msg.get("target_tilt_deg", 0.0))))

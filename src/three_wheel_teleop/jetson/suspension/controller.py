@@ -19,11 +19,16 @@ class Controller:
     fast_max_speed: float = 20.0
     deadband: float = 0.2
     i_limit_mm_s: float = 10.0
+    gs_enabled: bool = False
+    gs_k_ref: float = 0.18
+    gs_slope: float = 0.0
+    gs_pos_ref: float = 0.0
     speed: float = 0.0
     integral: float = 0.0
     last_p: float = 0.0
     last_i: float = 0.0
     last_d: float = 0.0
+    last_gs_scale: float = 1.0
 
     def reset(self):
         self.speed = 0.0
@@ -31,6 +36,17 @@ class Controller:
         self.last_p = 0.0
         self.last_i = 0.0
         self.last_d = 0.0
+        self.last_gs_scale = 1.0
+
+    def compute_gs_scale(self, position):
+        if not self.gs_enabled:
+            return 1.0
+        k_ref = max(0.05, min(0.50, float(self.gs_k_ref)))
+        slope = max(-0.01, min(0.01, float(self.gs_slope)))
+        pos_ref = max(-45.0, min(35.0, float(self.gs_pos_ref)))
+        k_local = k_ref + slope * (float(position) - pos_ref)
+        k_local = max(0.45 * k_ref, min(2.2 * k_ref, k_local))
+        return max(0.55, min(1.85, k_ref / k_local))
 
     def update(self, pitch, pitch_rate, position, dt, sensor_age, reference_valid):
         values = (pitch, pitch_rate, position, dt, sensor_age)
@@ -54,9 +70,11 @@ class Controller:
             accel_up = self.acceleration
         brake_accel = max(250.0, fast_spd * 6.0)
 
-        kp = max(0.0, float(self.kp))
-        ki = max(0.0, float(self.ki))
-        kd = max(0.0, float(self.kd))
+        gs_scale = self.compute_gs_scale(position)
+        self.last_gs_scale = gs_scale
+        kp = max(0.0, float(self.kp)) * gs_scale
+        ki = max(0.0, float(self.ki)) * gs_scale
+        kd = max(0.0, float(self.kd)) * gs_scale
         deadband = max(0.01, float(self.deadband))
 
         if abs(pitch) < deadband and abs(pitch_rate) < 0.2:
@@ -133,6 +151,14 @@ if __name__ == '__main__':
     c_pid.reset()
     assert c_pid.speed == 0.0 and c_pid.integral == 0.0
 
+    # Gain Scheduling verification
+    c_gs = Controller(kp=20.0, gs_enabled=True, gs_k_ref=0.16, gs_slope=0.002, gs_pos_ref=10.0, fast_max_speed=50.0)
+    assert abs(c_gs.compute_gs_scale(10.0) - 1.0) < 1e-9
+    assert abs(c_gs.compute_gs_scale(20.0) - (0.16 / 0.18)) < 1e-9
+    assert abs(c_gs.compute_gs_scale(-10.0) - (0.16 / 0.12)) < 1e-9
+    c_gs.update(0.5, 0.0, 20.0, 0.02, 0.0, True)
+    assert abs(c_gs.last_gs_scale - (0.16 / 0.18)) < 1e-9
+
     # Closed-loop plant simulation (K=0.1675 deg/mm, 60ms delay) across PID gains & 20..60 mm/s
     for kp, ki, kd in ((20.0, 0.0, 3.0), (20.0, 2.0, 3.0), (30.0, 5.0, 4.0), (15.0, 0.0, 4.0)):
         for spd in (20.0, 30.0, 50.0, 60.0):
@@ -152,4 +178,4 @@ if __name__ == '__main__':
                     if t >= 2.0:
                         max_after_2s = max(max_after_2s, abs(err))
                 assert max_after_2s <= 0.25, f"Oscillation pid=({kp},{ki},{kd}) spd={spd} init={init} max={max_after_2s}"
-    print('Offline checks passed: PID + anti-windup + oscillation-free across 20-60 mm/s')
+    print('Offline checks passed: PID + Gain Scheduling + anti-windup + oscillation-free across 20-60 mm/s')
