@@ -30,9 +30,51 @@ AI_MODES = [
     "Tyreus-Luyben (P진동 탐색 → PID)",
 ]
 
+AI_STRICTNESS = {
+    "엄격(양방향 정밀)": {
+        "max_os_pct": 5.0,
+        "max_os_deg": 0.08,
+        "max_osc": 0.5,
+        "max_p2p": 0.12,
+        "max_rise": 0.42,
+        "max_settle": 0.85,
+        "min_reach": 0.95,
+        "max_ss_err": 0.08,
+        "max_chatter": 1.5,
+        "push_kp_to": 50.0,
+        "verify_both_dirs": True,
+    },
+    "극한(최고속·무진동)": {
+        "max_os_pct": 3.0,
+        "max_os_deg": 0.05,
+        "max_osc": 0.5,
+        "max_p2p": 0.09,
+        "max_rise": 0.32,
+        "max_settle": 0.68,
+        "min_reach": 0.97,
+        "max_ss_err": 0.05,
+        "max_chatter": 1.0,
+        "push_kp_to": 58.0,
+        "verify_both_dirs": True,
+    },
+    "일반(빠른 완료)": {
+        "max_os_pct": 10.0,
+        "max_os_deg": 0.15,
+        "max_osc": 1.0,
+        "max_p2p": 0.22,
+        "max_rise": 0.58,
+        "max_settle": 1.20,
+        "min_reach": 0.90,
+        "max_ss_err": 0.14,
+        "max_chatter": 3.0,
+        "push_kp_to": 40.0,
+        "verify_both_dirs": False,
+    },
+}
+
 
 def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: float, deadband: float) -> dict:
-    """Extract transient, oscillation, steady-state, and ITAE metrics from a closed-loop step."""
+    """Extract transient, oscillation, chatter, steady-state, and ITAE metrics from a closed-loop step."""
     if not samples:
         return {
             "t_rise": 9.9,
@@ -44,6 +86,7 @@ def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: f
             "ss_err_abs": 9.9,
             "osc_cycles": 0.0,
             "late_p2p": 0.0,
+            "vel_chatter": 0.0,
             "pu_est": None,
             "k_est": None,
             "score": 999.0,
@@ -74,7 +117,7 @@ def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: f
             t_90 = tau
         err = s["tilt"] - target_tilt
         itae += tau * abs(err) * dt
-        if abs(err) > max(deadband, 0.20):
+        if abs(err) > max(deadband * 0.9, 0.15):
             last_unsettled = s["t"]
         if tau >= max(0.9, dur * 0.65):
             err_signed_vals.append(err)
@@ -94,7 +137,7 @@ def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: f
     prev_e_sign = 0
     for s in after_rise:
         e = s["tilt"] - target_tilt
-        sgn = 1 if e > 0.10 else (-1 if e < -0.10 else 0)
+        sgn = 1 if e > 0.08 else (-1 if e < -0.08 else 0)
         if sgn != 0:
             if prev_e_sign != 0 and sgn != prev_e_sign:
                 err_crossings += 1
@@ -104,7 +147,7 @@ def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: f
     post_peak = [s for s in samples if (s["t"] - t0) >= (t_90 if t_90 is not None else dur * 0.4)]
     rate_reversals = 0
     prev_r_sign = 0
-    rate_thresh = max(0.45, 0.35 * abs_amp)
+    rate_thresh = max(0.40, 0.30 * abs_amp)
     for s in post_peak:
         r = s["rate"]
         sgn = 1 if r > rate_thresh else (-1 if r < -rate_thresh else 0)
@@ -119,20 +162,35 @@ def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: f
         half_periods = [crossing_times[i] - crossing_times[i - 1] for i in range(1, len(crossing_times))]
         pu_est = round(2.0 * (sum(half_periods) / len(half_periods)), 3)
 
-    late = [s["tilt"] for s in samples if (s["t"] - t0) >= max(1.1, dur * 0.55)]
+    late_samples = [s for s in samples if (s["t"] - t0) >= max(1.1, dur * 0.55)]
+    late = [s["tilt"] for s in late_samples]
     late_p2p = (max(late) - min(late)) if late else 0.0
+
+    # Motor command velocity chatter in late window
+    vel_reversals = 0
+    prev_v_sign = 0
+    for s in late_samples:
+        v = s.get("vel", 0.0)
+        sgn = 1 if v > 1.0 else (-1 if v < -1.0 else 0)
+        if sgn != 0:
+            if prev_v_sign != 0 and sgn != prev_v_sign:
+                vel_reversals += 1
+            prev_v_sign = sgn
+    vel_chatter = vel_reversals / 2.0
 
     dx = samples[-1]["pos_mm"] - samples[0]["pos_mm"]
     dy = samples[-1]["tilt"] - samples[0]["tilt"]
     k_est = (dy / dx) if abs(dx) >= 1.2 and (dy * dx) > 0 else None
 
     score = (
-        itae
-        + 3.0 * overshoot_deg
-        + 2.5 * osc_cycles
-        + 4.0 * ss_err_abs
-        + 2.0 * late_p2p
-        + (2.0 if reached_frac < 0.85 else 0.0)
+        1.4 * itae
+        + 3.5 * overshoot_deg
+        + 3.0 * osc_cycles
+        + 5.0 * ss_err_abs
+        + 2.5 * late_p2p
+        + 0.8 * settle_s
+        + 0.6 * vel_chatter
+        + (2.5 if reached_frac < 0.92 else 0.0)
     )
     return {
         "t_rise": round(t_rise, 2),
@@ -144,6 +202,7 @@ def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: f
         "ss_err_abs": round(ss_err_abs, 3),
         "osc_cycles": round(osc_cycles, 1),
         "late_p2p": round(late_p2p, 2),
+        "vel_chatter": round(vel_chatter, 1),
         "pu_est": pu_est,
         "k_est": round(k_est, 4) if k_est is not None else None,
         "score": round(score, 3),
@@ -172,10 +231,10 @@ def choose_safe_step_target(pos_mm: float, step_mag: float = 1.0, prefer_dir: in
 def compute_simc_pid(k_est: float, t_rise: float, deadband: float) -> dict[str, float]:
     """Skogestad SIMC starting point adapted for velocity-controlled integrating suspension."""
     k_eff = max(0.08, min(0.45, float(k_est)))
-    theta = max(0.08, min(0.16, 0.08 + 0.05 * max(0.0, t_rise - 0.5)))
-    tau_c = max(0.14, 1.6 * theta)
-    kp = max(14.0, min(32.0, 1.0 / (k_eff * (tau_c + theta))))
-    kd = max(2.0, min(4.5, kp * 0.11))
+    theta = max(0.07, min(0.15, 0.07 + 0.04 * max(0.0, t_rise - 0.5)))
+    tau_c = max(0.11, 1.3 * theta)
+    kp = max(16.0, min(36.0, 1.0 / (k_eff * (tau_c + theta))))
+    kd = max(2.2, min(4.8, kp * 0.11))
     return {
         "kp": round(kp, 2),
         "ki": 0.0,
@@ -186,7 +245,7 @@ def compute_simc_pid(k_est: float, t_rise: float, deadband: float) -> dict[str, 
 
 def compute_tyreus_luyben_pid(ku: float, pu: float, deadband: float) -> dict[str, float]:
     """Tyreus-Luyben tuning rule (conservative integrating-friendly Ki cap)."""
-    kp = max(10.0, min(45.0, ku / 2.2))
+    kp = max(10.0, min(48.0, ku / 2.2))
     pu_c = max(0.20, min(1.8, pu))
     kd = max(1.8, min(8.0, kp * (pu_c / 6.3)))
     ki = max(0.0, min(3.5, kp / max(1.2, 4.0 * pu_c)))
@@ -198,49 +257,94 @@ def compute_tyreus_luyben_pid(ku: float, pu: float, deadband: float) -> dict[str
     }
 
 
-def rule_based_pid_step(cur: dict[str, float], m: dict, step_scale: float = 1.0) -> tuple[dict[str, float], str, bool]:
-    """Iterative diagnostic IF-THEN PID tuner (slow->Kp up, oscillation->Kd up, offset->Ki up)."""
+def rule_based_pid_step(
+    cur: dict[str, float],
+    m: dict,
+    step_scale: float = 1.0,
+    strict_cfg: dict | None = None,
+) -> tuple[dict[str, float], str, bool]:
+    """Strict diagnostic IF-THEN PID tuner (rise/settle, overshoot, oscillation, chatter, SS offset, deadband)."""
+    cfg = strict_cfg or AI_STRICTNESS["엄격(양방향 정밀)"]
     kp = float(cur["kp"])
     ki = float(cur["ki"])
     kd = float(cur["kd"])
     db = float(cur["deadband"])
     reasons: list[str] = []
 
-    if m["osc_cycles"] >= 2.0 or m["late_p2p"] >= 0.28 or m["overshoot_pct"] >= 22.0:
-        d_step = max(0.3, min(2.0, 0.8 * step_scale + 0.15 * m["osc_cycles"]))
+    if (
+        m["osc_cycles"] >= max(1.5, cfg["max_osc"] * 2.5)
+        or m["late_p2p"] >= max(0.22, cfg["max_p2p"] * 1.8)
+        or m["overshoot_pct"] >= max(16.0, cfg["max_os_pct"] * 2.8)
+    ):
+        d_step = max(0.35, min(2.0, 0.85 * step_scale + 0.15 * m["osc_cycles"]))
         kd = min(20.0, kd + d_step)
         reasons.append(f"진동/과오버슈트(진동={m['osc_cycles']}, OS={m['overshoot_pct']:.0f}%) → Kd +{d_step:.2f}")
-        if m["osc_cycles"] >= 3.0 or m["overshoot_pct"] >= 32.0 or kd >= 6.5:
-            kp_new = max(6.0, kp * (1.0 - 0.18 * step_scale))
+        if m["osc_cycles"] >= 2.5 or m["overshoot_pct"] >= 26.0 or kd >= 6.0:
+            kp_new = max(6.0, kp * (1.0 - 0.16 * step_scale))
             reasons.append(f"Kp {kp:.1f}→{kp_new:.1f} 감쇠")
             kp = kp_new
-        if ki > 0.0 and (m["overshoot_pct"] >= 18.0 or m["osc_cycles"] >= 2.0):
+        if ki > 0.0 and (m["overshoot_pct"] >= 15.0 or m["osc_cycles"] >= 1.5):
             ki_new = max(0.0, ki * 0.65)
             reasons.append(f"Ki {ki:.1f}→{ki_new:.1f} 하향")
             ki = ki_new
-    elif m["overshoot_pct"] >= 10.0 or m["osc_cycles"] >= 1.5:
+    elif m.get("vel_chatter", 0.0) > cfg["max_chatter"] or m["late_p2p"] > cfg["max_p2p"]:
+        d_step = 0.40 * step_scale
+        kd = min(20.0, kd + d_step)
+        reasons.append(f"미세 떨림/채터링(p2p={m['late_p2p']:.2f}°, chat={m.get('vel_chatter',0):.1f}) → Kd +{d_step:.2f}")
+        if m.get("vel_chatter", 0.0) >= cfg["max_chatter"] + 1.0 and db < 0.25:
+            db = min(0.25, db + 0.02)
+            reasons.append(f"DB→{db:.2f}°")
+    elif m["overshoot_pct"] > cfg["max_os_pct"] or m["overshoot_deg"] > cfg["max_os_deg"] or m["osc_cycles"] > cfg["max_osc"]:
         d_step = 0.45 * step_scale
         kd = min(20.0, kd + d_step)
-        reasons.append(f"약한 오버슈트/반동(OS={m['overshoot_pct']:.0f}%) → Kd +{d_step:.2f}")
-        if m["t_rise"] < 0.45 and m["overshoot_pct"] >= 15.0:
-            kp = max(6.0, kp * 0.92)
-            reasons.append(f"Kp → {kp:.1f} 미세하향")
-    elif m["t_rise"] > 0.75 or m["reached_frac"] < 0.88:
-        p_gain = 6.0 if (m["t_rise"] > 1.2 or m["reached_frac"] < 0.80) else 4.0
+        reasons.append(f"오버슈트/반동 초과(OS={m['overshoot_pct']:.1f}%>{cfg['max_os_pct']:.0f}%) → Kd +{d_step:.2f}")
+        if m["t_rise"] < 0.38 and m["overshoot_pct"] >= cfg["max_os_pct"] * 1.5:
+            kp = max(6.0, kp * (1.0 - 0.08 * step_scale))
+            reasons.append(f"Kp → {kp:.1f}")
+    elif m["t_rise"] > cfg["max_rise"] or m["settle_s"] > cfg["max_settle"] or m["reached_frac"] < cfg["min_reach"]:
+        slow_gap = max(m["t_rise"] - cfg["max_rise"], m["settle_s"] - cfg["max_settle"], 0.0)
+        p_gain = 6.5 if (slow_gap > 0.40 or m["reached_frac"] < 0.85) else 4.0
         p_step = p_gain * step_scale
         kp = min(80.0, kp + p_step)
-        reasons.append(f"반응 느림(상승 {m['t_rise']:.2f}s, 도달 {m['reached_frac']*100:.0f}%) → Kp +{p_step:.1f}")
-    elif m["ss_err_abs"] > max(0.14, db * 0.80):
-        i_step = min(2.0, max(0.6, m["ss_err_abs"] * 4.5)) * step_scale
-        ki = min(15.0, ki + i_step)
-        reasons.append(f"정상상태 잔류오차({m['ss_err']:+.2f}°) → Ki +{i_step:.2f}")
-    else:
-        if m["t_rise"] > 0.55 and kp < 45.0:
-            p_step = 2.5 * step_scale
-            kp = min(80.0, kp + p_step)
-            reasons.append(f"미세 고속화 → Kp +{p_step:.1f}")
+        reasons.append(
+            f"응답/정착 부족(상승 {m['t_rise']:.2f}s/{cfg['max_rise']:.2f}s, 정착 {m['settle_s']:.2f}s/{cfg['max_settle']:.2f}s) → Kp +{p_step:.1f}"
+        )
+        if kp >= 32.0 and kd < 4.5:
+            kd_nudge = 0.25 * step_scale
+            kd = min(20.0, kd + kd_nudge)
+            reasons.append(f"Kd +{kd_nudge:.2f} 동반보강")
+    elif m["ss_err_abs"] > cfg["max_ss_err"]:
+        min_db = max(0.05, round(cfg["max_ss_err"] * 0.85, 2))
+        if db > min_db and m["ss_err_abs"] <= db + 0.04:
+            step_db = max(0.02, round((db - min_db) * 0.5, 2))
+            db_new = max(min_db, round(db - step_db, 2))
+            reasons.append(f"정밀오차 초과({m['ss_err']:+.2f}°>{cfg['max_ss_err']:.2f}°) → DB {db:.2f}→{db_new:.2f}°")
+            db = db_new
+            if m["ss_err_abs"] > db:
+                i_step = min(1.0, max(0.3, m["ss_err_abs"] * 3.0)) * step_scale
+                ki = min(15.0, ki + i_step)
+                reasons.append(f"Ki +{i_step:.2f}")
         else:
-            reasons.append("수렴 양호(목표 범위 도달)")
+            i_step = min(2.0, max(0.6, m["ss_err_abs"] * 4.5)) * step_scale
+            ki = min(15.0, ki + i_step)
+            reasons.append(f"정상상태 오차({m['ss_err']:+.2f}°>{cfg['max_ss_err']:.2f}°) → Ki +{i_step:.2f}")
+            if db > min_db:
+                db = max(min_db, round(db - 0.02, 2))
+                reasons.append(f"DB→{db:.2f}°")
+    else:
+        if (
+            m["t_rise"] > cfg["max_rise"] * 0.78
+            and kp < cfg["push_kp_to"]
+            and m["overshoot_pct"] <= cfg["max_os_pct"] * 0.6
+            and m.get("vel_chatter", 0.0) <= 1.0
+        ):
+            p_step = 3.5 * step_scale
+            kp = min(80.0, kp + p_step)
+            reasons.append(f"여유 있음(OS {m['overshoot_pct']:.0f}%) → 더 빠른 응답 탐색 Kp +{p_step:.1f}")
+        else:
+            reasons.append(
+                f"엄격 기준 통과(상승 {m['t_rise']:.2f}s, 정착 {m['settle_s']:.2f}s, OS {m['overshoot_pct']:.1f}%, 오차 {m['ss_err_abs']:.2f}°)"
+            )
             return {"kp": round(kp, 2), "ki": round(ki, 2), "kd": round(kd, 2), "deadband": round(db, 2)}, "; ".join(reasons), True
 
     return {"kp": round(kp, 2), "ki": round(ki, 2), "kd": round(kd, 2), "deadband": round(db, 2)}, "; ".join(reasons), False
@@ -289,8 +393,9 @@ class SuspensionPidTunerApp:
 
         # AI Auto-Tune state
         self.ai_mode_var = tk.StringVar(value=AI_MODES[0])
+        self.ai_strict_var = tk.StringVar(value="엄격(양방향 정밀)")
         self.ai_step_deg_var = tk.StringVar(value="1.0")
-        self.ai_rounds_var = tk.StringVar(value="8")
+        self.ai_rounds_var = tk.StringVar(value="10")
         self.ai_auto_save_var = tk.BooleanVar(value=True)
         self.ai_status_var = tk.StringVar(value="AI 대기 중 — 연결 및 PID 제어 상태에서 버튼을 누르세요")
         self.ai_best_var = tk.StringVar(value="최적 기록: 아직 없음")
@@ -485,16 +590,27 @@ class SuspensionPidTunerApp:
             textvariable=self.ai_mode_var,
             values=AI_MODES,
             state="readonly",
-            width=36,
+            width=34,
         ).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        ai_r1b = ttk.Frame(ai_box)
+        ai_r1b.pack(fill="x", padx=8, pady=2)
+        ttk.Label(ai_r1b, text="수렴조건:").pack(side="left")
+        ttk.Combobox(
+            ai_r1b,
+            textvariable=self.ai_strict_var,
+            values=list(AI_STRICTNESS.keys()),
+            state="readonly",
+            width=16,
+        ).pack(side="left", padx=(4, 8))
+        ttk.Checkbutton(ai_r1b, text="완료 시 자동 저장", variable=self.ai_auto_save_var).pack(side="left")
 
         ai_r2 = ttk.Frame(ai_box)
         ai_r2.pack(fill="x", padx=8, pady=2)
         ttk.Label(ai_r2, text="스텝폭(°):").pack(side="left")
-        ttk.Combobox(ai_r2, textvariable=self.ai_step_deg_var, values=["0.8", "1.0", "1.2", "1.5"], state="readonly", width=5).pack(side="left", padx=(3, 8))
+        ttk.Combobox(ai_r2, textvariable=self.ai_step_deg_var, values=["0.8", "1.0", "1.2", "1.5"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(ai_r2, text="최대라운드:").pack(side="left")
-        ttk.Combobox(ai_r2, textvariable=self.ai_rounds_var, values=["6", "8", "10", "12"], state="readonly", width=4).pack(side="left", padx=(3, 8))
-        ttk.Checkbutton(ai_r2, text="완료 시 자동 저장", variable=self.ai_auto_save_var).pack(side="left")
+        ttk.Combobox(ai_r2, textvariable=self.ai_rounds_var, values=["8", "10", "12", "15"], state="readonly", width=4).pack(side="left", padx=(3, 8))
 
         ai_r3 = ttk.Frame(ai_box)
         ai_r3.pack(fill="x", padx=8, pady=(3, 3))
@@ -1222,6 +1338,8 @@ class SuspensionPidTunerApp:
 
         mode_str = self.ai_mode_var.get()
         mode_idx = AI_MODES.index(mode_str) if mode_str in AI_MODES else 0
+        strict_key = self.ai_strict_var.get()
+        strict_cfg = AI_STRICTNESS.get(strict_key, AI_STRICTNESS["엄격(양방향 정밀)"])
         try:
             step_mag = max(0.5, min(2.0, float(self.ai_step_deg_var.get())))
         except ValueError:
@@ -1229,7 +1347,7 @@ class SuspensionPidTunerApp:
         try:
             max_rounds = max(3, min(15, int(self.ai_rounds_var.get())))
         except ValueError:
-            max_rounds = 8
+            max_rounds = 10
 
         init_pid = self._current_pid_dict()
         if mode_idx == 2:
@@ -1246,6 +1364,9 @@ class SuspensionPidTunerApp:
         self.ai_ctx = {
             "mode_idx": mode_idx,
             "mode_str": mode_str,
+            "strict_key": strict_key,
+            "strict_cfg": strict_cfg,
+            "verified_dirs": set(),
             "step_mag": step_mag,
             "max_rounds": max_rounds,
             "round": 1,
@@ -1264,7 +1385,7 @@ class SuspensionPidTunerApp:
             "pid_sent_in_settle": False,
         }
 
-        self._append_ai_log(f"=== AI 튜닝 시작: {mode_str} (스텝 ±{step_mag:.1f}°, 최대 {max_rounds}회) ===")
+        self._append_ai_log(f"=== AI 튜닝 시작: {mode_str} | 조건={strict_key} (스텝 ±{step_mag:.1f}°, 최대 {max_rounds}회) ===")
         if phase == "paused":
             self.ai_status_var.set("AI 준비: 'PID 제어 시작' 명령 전송 중...")
             self._send_cmd("susp_restart")
@@ -1426,8 +1547,9 @@ class SuspensionPidTunerApp:
             improved_tag = ""
 
         summary = (
-            f"R{r} ({ctx['step_target']:+.1f}°) P={cur['kp']:.1f} I={cur['ki']:.1f} D={cur['kd']:.1f} | "
-            f"상승={m['t_rise']:.2f}s OS={m['overshoot_pct']:.0f}% 진동={m['osc_cycles']} 오차={m['ss_err']:+.2f}° 점수={score:.2f}{improved_tag}"
+            f"R{r} ({ctx['step_target']:+.1f}°) P={cur['kp']:.1f} I={cur['ki']:.1f} D={cur['kd']:.1f} DB={cur['deadband']:.2f} | "
+            f"상승={m['t_rise']:.2f}s 정착={m['settle_s']:.2f}s OS={m['overshoot_pct']:.0f}% 진동={m['osc_cycles']} "
+            f"채터={m.get('vel_chatter', 0):.1f} 오차={m['ss_err']:+.2f}° 점수={score:.2f}{improved_tag}"
         )
 
         mode_idx = ctx["mode_idx"]
@@ -1442,12 +1564,13 @@ class SuspensionPidTunerApp:
                 pu = m["pu_est"] if m["pu_est"] else 0.38
                 nxt = compute_tyreus_luyben_pid(ku, pu, cur["deadband"])
                 ctx["tl_phase"] = "refine"
+                ctx["verified_dirs"] = set()
                 why = f"임계진동 추정(Ku≈{ku:.1f}, Pu≈{pu:.2f}s) → Tyreus-Luyben 적용 후 미세조정"
             else:
                 nxt["kp"] = min(62.0, round(cur["kp"] + 10.0, 2))
                 why = f"TL 탐색: 진동 미달 → P={cur['kp']:.0f}→{nxt['kp']:.0f} 상향"
         else:
-            # Hybrid SIMC jump on Round 1 if helpful, otherwise Rule-Based Iterative tuning
+            # Hybrid SIMC jump on Round 1 if helpful, otherwise Strict Rule-Based Iterative tuning
             if (
                 mode_idx == 0
                 and r == 1
@@ -1457,24 +1580,54 @@ class SuspensionPidTunerApp:
                 and (m["t_rise"] > 0.72 or m["reached_frac"] < 0.88)
             ):
                 nxt = compute_simc_pid(m["k_est"], m["t_rise"], cur["deadband"])
+                ctx["verified_dirs"] = set()
                 why = f"SIMC 모델추정(k'={m['k_est']:.3f}°/mm) → 초기 게인 점프(P={nxt['kp']:.1f}, I={nxt['ki']:.1f}, D={nxt['kd']:.1f})"
             else:
                 base_cur = cur
                 base_m = m
-                if ctx["best"] is not None and score > ctx["best"][0] * 1.35 and r >= 2:
+                same_as_best = (
+                    ctx["best"] is not None
+                    and all(abs(cur[k] - ctx["best"][1][k]) < 1e-6 for k in cur)
+                )
+                if not same_as_best and ctx["best"] is not None and score > ctx["best"][0] * 1.35 and r >= 2:
                     ctx["step_scale"] = max(0.45, ctx["step_scale"] * 0.7)
                     base_cur = dict(ctx["best"][1])
                     base_m = dict(ctx["best"][2])
+                    ctx["verified_dirs"] = set()
                     why_prefix = f"성능저하(점수 {score:.2f}>{ctx['best'][0]:.2f})→R{ctx['best'][3]} 기반 보폭×{ctx['step_scale']:.2f}; "
                 else:
                     why_prefix = ""
-                nxt, rule_why, done = rule_based_pid_step(base_cur, base_m, ctx["step_scale"])
+
+                nxt, rule_why, done = rule_based_pid_step(base_cur, base_m, ctx["step_scale"], ctx["strict_cfg"])
+                same_as_cur = all(abs(nxt[k] - cur[k]) < 0.01 for k in cur)
+                if done:
+                    if same_as_cur:
+                        if ctx["strict_cfg"].get("verify_both_dirs", False):
+                            cur_dir = 1 if ctx["step_target"] >= 0.0 else -1
+                            ctx["verified_dirs"].add(cur_dir)
+                            if len(ctx["verified_dirs"]) < 2 and r < ctx["max_rounds"]:
+                                done = False
+                                nxt = dict(cur)
+                                ctx["prefer_dir"] = -cur_dir
+                                dir_txt = "+방향" if cur_dir > 0 else "-방향"
+                                opp_txt = "-방향" if cur_dir > 0 else "+방향"
+                                rule_why += f" → 1차({dir_txt}) 엄격 통과! 반대({opp_txt}) 양방향 검증 실행"
+                    else:
+                        ctx["verified_dirs"] = set()
+                        if r < ctx["max_rounds"]:
+                            done = False
+                            rule_why += " → 최적 후보 게인 재검증 실행"
+                else:
+                    ctx["verified_dirs"] = set()
                 why = why_prefix + rule_why
 
         self._append_ai_log(f"{summary} → {why}")
 
         if done or r >= ctx["max_rounds"]:
-            end_reason = "최적 수렴 완료" if done else f"최대 라운드({ctx['max_rounds']}회) 완료"
+            if done:
+                end_reason = "정밀 양방향 수렴 완료" if ctx["strict_cfg"].get("verify_both_dirs", False) else "엄격 수렴 완료"
+            else:
+                end_reason = f"최대 라운드({ctx['max_rounds']}회) 완료"
             self.stop_ai_tuning(end_reason, restore_target=True, completed=True)
             return
 
