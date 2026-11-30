@@ -24,13 +24,234 @@ PID_SPECS = [
     ("deadband", "Deadband", 0.05, 1.0, 0.01, 0.20, "°"),
 ]
 
+AI_MODES = [
+    "하이브리드 AI (SIMC 추정 + 규칙기반)",
+    "규칙 기반 반복 (느림→P↑, 진동→D↑, 오차→I↑)",
+    "Tyreus-Luyben (P진동 탐색 → PID)",
+]
+
+
+def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: float, deadband: float) -> dict:
+    """Extract transient, oscillation, steady-state, and ITAE metrics from a closed-loop step."""
+    if not samples:
+        return {
+            "t_rise": 9.9,
+            "reached_frac": 0.0,
+            "overshoot_deg": 0.0,
+            "overshoot_pct": 0.0,
+            "settle_s": 9.9,
+            "ss_err": 0.0,
+            "ss_err_abs": 9.9,
+            "osc_cycles": 0.0,
+            "late_p2p": 0.0,
+            "pu_est": None,
+            "k_est": None,
+            "score": 999.0,
+        }
+    amp = target_tilt - start_tilt
+    sign = 1.0 if amp >= 0.0 else -1.0
+    abs_amp = max(0.1, abs(amp))
+    t0 = samples[0]["t"]
+    t_last = samples[-1]["t"]
+    dur = max(0.2, t_last - t0)
+
+    t_10 = None
+    t_90 = None
+    max_progress = -1e9
+    last_unsettled = t0
+    err_signed_vals = []
+    itae = 0.0
+
+    for i, s in enumerate(samples):
+        dt = max(0.01, samples[i]["t"] - samples[i - 1]["t"]) if i > 0 else 0.05
+        tau = max(0.0, s["t"] - t0)
+        prog = (s["tilt"] - start_tilt) * sign
+        if prog > max_progress:
+            max_progress = prog
+        if t_10 is None and prog >= 0.10 * abs_amp:
+            t_10 = tau
+        if t_90 is None and prog >= 0.90 * abs_amp:
+            t_90 = tau
+        err = s["tilt"] - target_tilt
+        itae += tau * abs(err) * dt
+        if abs(err) > max(deadband, 0.20):
+            last_unsettled = s["t"]
+        if tau >= max(0.9, dur * 0.65):
+            err_signed_vals.append(err)
+
+    t_rise = (t_90 - t_10) if (t_10 is not None and t_90 is not None) else dur
+    reached_frac = max_progress / abs_amp
+    overshoot_deg = max(0.0, max_progress - abs_amp)
+    overshoot_pct = (overshoot_deg / abs_amp) * 100.0
+    settle_s = max(0.0, last_unsettled - t0)
+    ss_err_signed = (sum(err_signed_vals) / len(err_signed_vals)) if err_signed_vals else 0.0
+    ss_err_abs = (sum(abs(x) for x in err_signed_vals) / len(err_signed_vals)) if err_signed_vals else 0.0
+
+    # Oscillation detection after reaching 70% of step (avoids counting initial ramp)
+    after_rise = [s for s in samples if (s["tilt"] - start_tilt) * sign >= 0.70 * abs_amp]
+    err_crossings = 0
+    crossing_times = []
+    prev_e_sign = 0
+    for s in after_rise:
+        e = s["tilt"] - target_tilt
+        sgn = 1 if e > 0.10 else (-1 if e < -0.10 else 0)
+        if sgn != 0:
+            if prev_e_sign != 0 and sgn != prev_e_sign:
+                err_crossings += 1
+                crossing_times.append(s["t"])
+            prev_e_sign = sgn
+
+    post_peak = [s for s in samples if (s["t"] - t0) >= (t_90 if t_90 is not None else dur * 0.4)]
+    rate_reversals = 0
+    prev_r_sign = 0
+    rate_thresh = max(0.45, 0.35 * abs_amp)
+    for s in post_peak:
+        r = s["rate"]
+        sgn = 1 if r > rate_thresh else (-1 if r < -rate_thresh else 0)
+        if sgn != 0:
+            if prev_r_sign != 0 and sgn != prev_r_sign:
+                rate_reversals += 1
+            prev_r_sign = sgn
+
+    osc_cycles = max(err_crossings, rate_reversals) / 2.0
+    pu_est = None
+    if len(crossing_times) >= 2:
+        half_periods = [crossing_times[i] - crossing_times[i - 1] for i in range(1, len(crossing_times))]
+        pu_est = round(2.0 * (sum(half_periods) / len(half_periods)), 3)
+
+    late = [s["tilt"] for s in samples if (s["t"] - t0) >= max(1.1, dur * 0.55)]
+    late_p2p = (max(late) - min(late)) if late else 0.0
+
+    dx = samples[-1]["pos_mm"] - samples[0]["pos_mm"]
+    dy = samples[-1]["tilt"] - samples[0]["tilt"]
+    k_est = (dy / dx) if abs(dx) >= 1.2 and (dy * dx) > 0 else None
+
+    score = (
+        itae
+        + 3.0 * overshoot_deg
+        + 2.5 * osc_cycles
+        + 4.0 * ss_err_abs
+        + 2.0 * late_p2p
+        + (2.0 if reached_frac < 0.85 else 0.0)
+    )
+    return {
+        "t_rise": round(t_rise, 2),
+        "reached_frac": round(reached_frac, 2),
+        "overshoot_deg": round(overshoot_deg, 2),
+        "overshoot_pct": round(overshoot_pct, 1),
+        "settle_s": round(settle_s, 2),
+        "ss_err": round(ss_err_signed, 3),
+        "ss_err_abs": round(ss_err_abs, 3),
+        "osc_cycles": round(osc_cycles, 1),
+        "late_p2p": round(late_p2p, 2),
+        "pu_est": pu_est,
+        "k_est": round(k_est, 4) if k_est is not None else None,
+        "score": round(score, 3),
+    }
+
+
+def choose_safe_step_target(pos_mm: float, step_mag: float = 1.0, prefer_dir: int = 1) -> float:
+    """Pick +step_mag or -step_mag while keeping safe margin inside [-41.8, +28.2] mm."""
+    mag = max(0.5, min(2.0, float(step_mag)))
+    need_mm = mag / 0.14 + 5.0
+    can_pos = (28.2 - pos_mm) >= need_mm
+    can_neg = (pos_mm - (-41.8)) >= need_mm
+    if prefer_dir >= 0:
+        if can_pos:
+            return round(mag, 2)
+        if can_neg:
+            return round(-mag, 2)
+    else:
+        if can_neg:
+            return round(-mag, 2)
+        if can_pos:
+            return round(mag, 2)
+    return round(0.6 if (28.2 - pos_mm) > (pos_mm + 41.8) else -0.6, 2)
+
+
+def compute_simc_pid(k_est: float, t_rise: float, deadband: float) -> dict[str, float]:
+    """Skogestad SIMC starting point adapted for velocity-controlled integrating suspension."""
+    k_eff = max(0.08, min(0.45, float(k_est)))
+    theta = max(0.08, min(0.16, 0.08 + 0.05 * max(0.0, t_rise - 0.5)))
+    tau_c = max(0.14, 1.6 * theta)
+    kp = max(14.0, min(32.0, 1.0 / (k_eff * (tau_c + theta))))
+    kd = max(2.0, min(4.5, kp * 0.11))
+    return {
+        "kp": round(kp, 2),
+        "ki": 0.0,
+        "kd": round(kd, 2),
+        "deadband": round(deadband, 2),
+    }
+
+
+def compute_tyreus_luyben_pid(ku: float, pu: float, deadband: float) -> dict[str, float]:
+    """Tyreus-Luyben tuning rule (conservative integrating-friendly Ki cap)."""
+    kp = max(10.0, min(45.0, ku / 2.2))
+    pu_c = max(0.20, min(1.8, pu))
+    kd = max(1.8, min(8.0, kp * (pu_c / 6.3)))
+    ki = max(0.0, min(3.5, kp / max(1.2, 4.0 * pu_c)))
+    return {
+        "kp": round(kp, 2),
+        "ki": round(ki, 2),
+        "kd": round(kd, 2),
+        "deadband": round(deadband, 2),
+    }
+
+
+def rule_based_pid_step(cur: dict[str, float], m: dict, step_scale: float = 1.0) -> tuple[dict[str, float], str, bool]:
+    """Iterative diagnostic IF-THEN PID tuner (slow->Kp up, oscillation->Kd up, offset->Ki up)."""
+    kp = float(cur["kp"])
+    ki = float(cur["ki"])
+    kd = float(cur["kd"])
+    db = float(cur["deadband"])
+    reasons: list[str] = []
+
+    if m["osc_cycles"] >= 2.0 or m["late_p2p"] >= 0.28 or m["overshoot_pct"] >= 22.0:
+        d_step = max(0.3, min(2.0, 0.8 * step_scale + 0.15 * m["osc_cycles"]))
+        kd = min(20.0, kd + d_step)
+        reasons.append(f"진동/과오버슈트(진동={m['osc_cycles']}, OS={m['overshoot_pct']:.0f}%) → Kd +{d_step:.2f}")
+        if m["osc_cycles"] >= 3.0 or m["overshoot_pct"] >= 32.0 or kd >= 6.5:
+            kp_new = max(6.0, kp * (1.0 - 0.18 * step_scale))
+            reasons.append(f"Kp {kp:.1f}→{kp_new:.1f} 감쇠")
+            kp = kp_new
+        if ki > 0.0 and (m["overshoot_pct"] >= 18.0 or m["osc_cycles"] >= 2.0):
+            ki_new = max(0.0, ki * 0.65)
+            reasons.append(f"Ki {ki:.1f}→{ki_new:.1f} 하향")
+            ki = ki_new
+    elif m["overshoot_pct"] >= 10.0 or m["osc_cycles"] >= 1.5:
+        d_step = 0.45 * step_scale
+        kd = min(20.0, kd + d_step)
+        reasons.append(f"약한 오버슈트/반동(OS={m['overshoot_pct']:.0f}%) → Kd +{d_step:.2f}")
+        if m["t_rise"] < 0.45 and m["overshoot_pct"] >= 15.0:
+            kp = max(6.0, kp * 0.92)
+            reasons.append(f"Kp → {kp:.1f} 미세하향")
+    elif m["t_rise"] > 0.75 or m["reached_frac"] < 0.88:
+        p_gain = 6.0 if (m["t_rise"] > 1.2 or m["reached_frac"] < 0.80) else 4.0
+        p_step = p_gain * step_scale
+        kp = min(80.0, kp + p_step)
+        reasons.append(f"반응 느림(상승 {m['t_rise']:.2f}s, 도달 {m['reached_frac']*100:.0f}%) → Kp +{p_step:.1f}")
+    elif m["ss_err_abs"] > max(0.14, db * 0.80):
+        i_step = min(2.0, max(0.6, m["ss_err_abs"] * 4.5)) * step_scale
+        ki = min(15.0, ki + i_step)
+        reasons.append(f"정상상태 잔류오차({m['ss_err']:+.2f}°) → Ki +{i_step:.2f}")
+    else:
+        if m["t_rise"] > 0.55 and kp < 45.0:
+            p_step = 2.5 * step_scale
+            kp = min(80.0, kp + p_step)
+            reasons.append(f"미세 고속화 → Kp +{p_step:.1f}")
+        else:
+            reasons.append("수렴 양호(목표 범위 도달)")
+            return {"kp": round(kp, 2), "ki": round(ki, 2), "kd": round(kd, 2), "deadband": round(db, 2)}, "; ".join(reasons), True
+
+    return {"kp": round(kp, 2), "ki": round(ki, 2), "kd": round(kd, 2), "deadband": round(db, 2)}, "; ".join(reasons), False
+
 
 class SuspensionPidTunerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("서스펜션 모터 PID 게인 튜닝 프로그램 (Jetson: minseong)")
-        self.root.geometry("1160x780")
-        self.root.minsize(1000, 700)
+        self.root.geometry("1240x870")
+        self.root.minsize(1060, 760)
 
         self.proc = None
         self.rx_queue: queue.Queue = queue.Queue()
@@ -66,6 +287,17 @@ class SuspensionPidTunerApp:
         self._pid_debounce_id = None
         self._synced_initial_pid = False
 
+        # AI Auto-Tune state
+        self.ai_mode_var = tk.StringVar(value=AI_MODES[0])
+        self.ai_step_deg_var = tk.StringVar(value="1.0")
+        self.ai_rounds_var = tk.StringVar(value="8")
+        self.ai_auto_save_var = tk.BooleanVar(value=True)
+        self.ai_status_var = tk.StringVar(value="AI 대기 중 — 연결 및 PID 제어 상태에서 버튼을 누르세요")
+        self.ai_best_var = tk.StringVar(value="최적 기록: 아직 없음")
+        self.ai_running = False
+        self.ai_ctx = None
+        self.latest_susp_state: dict = {}
+
         # Status strings
         self.status_var = tk.StringVar(value="대기 중 — '서스펜션 단독 연결'을 누르세요 (바퀴 모터 전원 불필요)")
         self.phase_var = tk.StringVar(value="상태: 연결 전")
@@ -88,6 +320,7 @@ class SuspensionPidTunerApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(50, self._tick_rx)
         self.root.after(100, self._redraw_plots)
+        self.root.after(100, self._ai_tick)
 
     def _build_ui(self):
         # Top status & connection bar
@@ -240,6 +473,39 @@ class SuspensionPidTunerApp:
         self.tgt_go_btn.pack(side="left")
         ttk.Label(step_row2, text="(안전범위 -3.5° ~ +3.5°)", font=("AppleGothic", 9), foreground="#666666").pack(side="left", padx=8)
 
+        # 5. AI Auto-Tune
+        ai_box = ttk.LabelFrame(parent, text="5. AI 자동 PID 튜닝 (원격 스텝 응답 분석 → P/I/D 자동 최적화)")
+        ai_box.pack(fill="x", pady=(0, 4))
+
+        ai_r1 = ttk.Frame(ai_box)
+        ai_r1.pack(fill="x", padx=8, pady=(4, 2))
+        ttk.Label(ai_r1, text="방식:").pack(side="left")
+        ttk.Combobox(
+            ai_r1,
+            textvariable=self.ai_mode_var,
+            values=AI_MODES,
+            state="readonly",
+            width=36,
+        ).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        ai_r2 = ttk.Frame(ai_box)
+        ai_r2.pack(fill="x", padx=8, pady=2)
+        ttk.Label(ai_r2, text="스텝폭(°):").pack(side="left")
+        ttk.Combobox(ai_r2, textvariable=self.ai_step_deg_var, values=["0.8", "1.0", "1.2", "1.5"], state="readonly", width=5).pack(side="left", padx=(3, 8))
+        ttk.Label(ai_r2, text="최대라운드:").pack(side="left")
+        ttk.Combobox(ai_r2, textvariable=self.ai_rounds_var, values=["6", "8", "10", "12"], state="readonly", width=4).pack(side="left", padx=(3, 8))
+        ttk.Checkbutton(ai_r2, text="완료 시 자동 저장", variable=self.ai_auto_save_var).pack(side="left")
+
+        ai_r3 = ttk.Frame(ai_box)
+        ai_r3.pack(fill="x", padx=8, pady=(3, 3))
+        self.ai_start_btn = ttk.Button(ai_r3, text="AI 자동 튜닝 시작", command=self.start_ai_tuning, state="disabled")
+        self.ai_start_btn.pack(side="left", padx=(0, 6))
+        self.ai_stop_btn = ttk.Button(ai_r3, text="AI 중단", command=lambda: self.stop_ai_tuning("사용자 중단"), state="disabled")
+        self.ai_stop_btn.pack(side="left", padx=(0, 6))
+
+        ttk.Label(ai_box, textvariable=self.ai_status_var, font=("AppleGothic", 9, "bold"), foreground="#0d47a1", wraplength=415).pack(anchor="w", padx=8, pady=(1, 1))
+        ttk.Label(ai_box, textvariable=self.ai_best_var, font=("Menlo", 9, "bold"), foreground="#2e7d32", wraplength=415).pack(anchor="w", padx=8, pady=(0, 5))
+
     def _build_right_plots(self, parent: ttk.Frame):
         # Telemetry banner
         tel_box = ttk.LabelFrame(parent, text="실시간 텔레메트리 및 스텝 응답 성능")
@@ -261,15 +527,26 @@ class SuspensionPidTunerApp:
 
         # Graph 1: Angle tracking
         g1_box = ttk.LabelFrame(parent, text="그래프 1: 차체 기울기 vs 목표 각도 (°)  [파랑=현재각 | 보라점선=목표각 | 연두음영=Deadband]")
-        g1_box.pack(fill="both", expand=True, pady=(0, 6))
-        self.angle_canvas = tk.Canvas(g1_box, bg="#ffffff", highlightthickness=1, highlightbackground="#cccccc", height=235)
+        g1_box.pack(fill="both", expand=True, pady=(0, 5))
+        self.angle_canvas = tk.Canvas(g1_box, bg="#ffffff", highlightthickness=1, highlightbackground="#cccccc", height=215)
         self.angle_canvas.pack(fill="both", expand=True, padx=4, pady=4)
 
         # Graph 2: Velocity & Position
         g2_box = ttk.LabelFrame(parent, text="그래프 2: 액추에이터 명령 속도 (초록, mm/s) & 위치 (주황, mm)")
-        g2_box.pack(fill="both", expand=True)
-        self.act_canvas = tk.Canvas(g2_box, bg="#ffffff", highlightthickness=1, highlightbackground="#cccccc", height=225)
+        g2_box.pack(fill="both", expand=True, pady=(0, 5))
+        self.act_canvas = tk.Canvas(g2_box, bg="#ffffff", highlightthickness=1, highlightbackground="#cccccc", height=205)
         self.act_canvas.pack(fill="both", expand=True, padx=4, pady=4)
+
+        # AI Reasoning Log
+        ai_log_box = ttk.LabelFrame(parent, text="AI PID 튜닝 판단 로그 (목표각 스텝별 응답 분석 및 게인 변경 이유)")
+        ai_log_box.pack(fill="x")
+        log_frame = ttk.Frame(ai_log_box)
+        log_frame.pack(fill="x", padx=4, pady=4)
+        self.ai_log_text = tk.Text(log_frame, height=6, font=("Menlo", 9), wrap="word", state="disabled", bg="#fafafa")
+        scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.ai_log_text.yview)
+        self.ai_log_text.configure(yscrollcommand=scroll.set)
+        self.ai_log_text.pack(side="left", fill="x", expand=True)
+        scroll.pack(side="right", fill="y")
 
     def _bind_keys(self):
         self.root.bind_all("<KeyPress>", self._on_key_press)
@@ -293,9 +570,12 @@ class SuspensionPidTunerApp:
             self.save_pid_btn,
             self.reset_i_btn,
             self.tgt_go_btn,
+            self.ai_start_btn,
             *self.step_btns,
         ):
             w.config(state=st)
+        if not enabled:
+            self.ai_stop_btn.config(state="disabled")
 
     def _update_sum_label(self):
         try:
@@ -498,6 +778,8 @@ class SuspensionPidTunerApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def stop_worker(self):
+        if self.ai_running:
+            self.stop_ai_tuning("워커 정지", restore_target=False)
         if self.proc and self.proc.poll() is None:
             try:
                 if self.proc.stdin:
@@ -601,6 +883,8 @@ class SuspensionPidTunerApp:
                     t_rel = time.monotonic() - self.t0_local
                 self._handle_susp_state(s, float(t_rel))
             elif mtype in ("error", "stderr"):
+                if self.ai_running:
+                    self.stop_ai_tuning("통신 오류로 중단", restore_target=False)
                 self.status_var.set(f"오류/중단: {msg.get('message', '')}")
                 self.running = False
                 self.start_btn.config(state="normal")
@@ -609,6 +893,8 @@ class SuspensionPidTunerApp:
                 self._set_controls_enabled(False)
             elif mtype in ("stopped", "eof"):
                 if self.running:
+                    if self.ai_running:
+                        self.stop_ai_tuning("연결 종료됨", restore_target=False)
                     self.running = False
                     self.start_btn.config(state="normal")
                     self.flash_btn.config(state="normal")
@@ -620,6 +906,7 @@ class SuspensionPidTunerApp:
             self.root.after(25, self._tick_rx)
 
     def _handle_susp_state(self, s: dict, t_rel: float):
+        self.latest_susp_state = dict(s)
         phase = s.get("phase", "unknown")
         reason = s.get("pause_reason") or ""
         phase_map = {
@@ -691,9 +978,13 @@ class SuspensionPidTunerApp:
                 "d": d_t,
                 "phase": phase,
                 "deadband": float((pid_gains or {}).get("deadband", 0.2)),
+                "wall_t": time.monotonic(),
             }
+            self.latest_sample = sample
             if not self.paused_plot:
                 self.history.append(sample)
+            if self.ai_running and self.ai_ctx and self.ai_ctx.get("state") == "run_step":
+                self.ai_ctx["step_samples"].append(sample)
             self._update_step_metrics(sample)
 
     def _update_step_metrics(self, sample: dict):
@@ -894,6 +1185,309 @@ class SuspensionPidTunerApp:
                 pos_pts.extend((x, y_pos(s["pos_mm"])))
             c.create_line(*pos_pts, fill="#ef6c00", width=2.0)
             c.create_line(*vel_pts, fill="#2e7d32", width=2.0)
+
+    def _append_ai_log(self, text: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.ai_log_text.configure(state="normal")
+        self.ai_log_text.insert("end", f"[{ts}] {text}\n")
+        self.ai_log_text.see("end")
+        self.ai_log_text.configure(state="disabled")
+
+    def _apply_ai_pid_live(self, pid: dict[str, float], save: bool = False, reset_i: bool = True):
+        self._set_pid_widgets(pid)
+        payload = dict(pid)
+        payload["type"] = "susp_pid"
+        payload["save"] = bool(save)
+        payload["reset_i"] = bool(reset_i)
+        self._write_json(payload)
+        if save:
+            self.save_note_var.set(
+                f"AI 최적 게인 저장 완료: P={pid['kp']:.2f}, I={pid['ki']:.2f}, D={pid['kd']:.2f}, DB={pid['deadband']:.2f}°"
+            )
+        else:
+            self.save_note_var.set(
+                f"AI 테스트 반영: P={pid['kp']:.2f}, I={pid['ki']:.2f}, D={pid['kd']:.2f}, DB={pid['deadband']:.2f}°"
+            )
+
+    def start_ai_tuning(self):
+        if not self.running or self.ai_running:
+            return
+        phase = self.latest_susp_state.get("phase", "connecting")
+        if phase == "calibration_required":
+            self.err_msg_var.set("AI 시작 불가: 먼저 '캘리브레이션 적용'을 완료하세요.")
+            return
+        if phase not in ("paused", "maintaining"):
+            self.err_msg_var.set(f"AI 시작 불가: 현재 상태({phase})에서는 시작할 수 없습니다.")
+            return
+
+        mode_str = self.ai_mode_var.get()
+        mode_idx = AI_MODES.index(mode_str) if mode_str in AI_MODES else 0
+        try:
+            step_mag = max(0.5, min(2.0, float(self.ai_step_deg_var.get())))
+        except ValueError:
+            step_mag = 1.0
+        try:
+            max_rounds = max(3, min(15, int(self.ai_rounds_var.get())))
+        except ValueError:
+            max_rounds = 8
+
+        init_pid = self._current_pid_dict()
+        if mode_idx == 2:
+            start_pid = {"kp": 22.0, "ki": 0.0, "kd": 0.5, "deadband": init_pid["deadband"]}
+        else:
+            start_pid = dict(init_pid)
+
+        self.ai_running = True
+        self.ai_start_btn.config(state="disabled")
+        self.ai_stop_btn.config(state="normal")
+        self.err_msg_var.set("")
+        self.ai_best_var.set("최적 기록: 탐색 진행 중...")
+
+        self.ai_ctx = {
+            "mode_idx": mode_idx,
+            "mode_str": mode_str,
+            "step_mag": step_mag,
+            "max_rounds": max_rounds,
+            "round": 1,
+            "state": "wait_maintaining" if phase == "paused" else "settle_zero",
+            "state_t": time.monotonic(),
+            "stable_since": None,
+            "cur_pid": start_pid,
+            "initial_pid": dict(init_pid),
+            "best": None,
+            "step_scale": 1.0,
+            "prefer_dir": 1,
+            "step_target": 0.0,
+            "step_start_tilt": 0.0,
+            "step_samples": [],
+            "tl_phase": "probe" if mode_idx == 2 else "refine",
+            "pid_sent_in_settle": False,
+        }
+
+        self._append_ai_log(f"=== AI 튜닝 시작: {mode_str} (스텝 ±{step_mag:.1f}°, 최대 {max_rounds}회) ===")
+        if phase == "paused":
+            self.ai_status_var.set("AI 준비: 'PID 제어 시작' 명령 전송 중...")
+            self._send_cmd("susp_restart")
+        else:
+            self.ai_status_var.set(f"[R1/{max_rounds}] 0.0° 수평 안정화 중...")
+            self._apply_ai_pid_live(start_pid, save=False, reset_i=True)
+            self.send_target(0.0)
+            self.ai_ctx["pid_sent_in_settle"] = True
+
+    def stop_ai_tuning(self, reason: str = "중단됨", restore_target: bool = True, completed: bool = False):
+        ctx = self.ai_ctx
+        self.ai_running = False
+        self.ai_ctx = None
+        if self.running:
+            self.ai_start_btn.config(state="normal")
+        else:
+            self.ai_start_btn.config(state="disabled")
+        self.ai_stop_btn.config(state="disabled")
+
+        if ctx and restore_target and self.running:
+            best = ctx.get("best")
+            if best is not None:
+                best_score, best_pid, best_m, best_r = best
+                do_save = bool(completed and self.ai_auto_save_var.get())
+                self._apply_ai_pid_live(best_pid, save=do_save, reset_i=True)
+                self.ai_best_var.set(
+                    f"최적(R{best_r}): P={best_pid['kp']:.2f} I={best_pid['ki']:.2f} D={best_pid['kd']:.2f} DB={best_pid['deadband']:.2f}° (점수={best_score:.2f})"
+                )
+                self._append_ai_log(
+                    f"=== {reason} → 최적 R{best_r} 게인 복원: P={best_pid['kp']:.2f}, I={best_pid['ki']:.2f}, D={best_pid['kd']:.2f}, DB={best_pid['deadband']:.2f}° (상승 {best_m['t_rise']:.2f}s, OS {best_m['overshoot_pct']:.0f}%) ==="
+                )
+            else:
+                self._apply_ai_pid_live(ctx["initial_pid"], save=False, reset_i=True)
+                self._append_ai_log(f"=== {reason} → 시작 게인으로 복원 ===")
+            if self.latest_susp_state.get("phase") == "maintaining":
+                self.send_target(0.0)
+        elif ctx:
+            self._append_ai_log(f"=== AI 종료: {reason} ===")
+
+        self.ai_status_var.set(f"AI 상태: {reason}")
+
+    def _ai_tick(self):
+        if self.ai_running and self.ai_ctx and self.running:
+            self._step_ai_machine()
+        if not self.closing:
+            self.root.after(100, self._ai_tick)
+
+    def _step_ai_machine(self):
+        ctx = self.ai_ctx
+        if not ctx:
+            return
+        now = time.monotonic()
+        phase = self.latest_susp_state.get("phase", "unknown")
+        sample = getattr(self, "latest_sample", None)
+
+        if ctx["state"] == "wait_maintaining":
+            if phase == "maintaining":
+                ctx["state"] = "settle_zero"
+                ctx["state_t"] = now
+                ctx["stable_since"] = None
+                ctx["pid_sent_in_settle"] = False
+                self._apply_ai_pid_live(ctx["cur_pid"], save=False, reset_i=True)
+                self.send_target(0.0)
+                ctx["pid_sent_in_settle"] = True
+                self.ai_status_var.set(f"[R{ctx['round']}/{ctx['max_rounds']}] 0.0° 수평 안정화 중...")
+                return
+            if now - ctx["state_t"] > 3.5 or phase in ("calibration_required", "exited"):
+                self.stop_ai_tuning("PID 제어 시작 실패/상태 오류")
+                return
+            return
+
+        if phase != "maintaining":
+            self.stop_ai_tuning(f"제어 중단됨 (phase={phase})", restore_target=True)
+            return
+        if not sample or (now - sample.get("wall_t", now)) > 1.5:
+            if now - ctx["state_t"] > 2.5:
+                self.stop_ai_tuning("텔레메트리 수신 지연")
+            return
+
+        tilt = sample["tilt"]
+        rate = sample["rate"]
+        pos_mm = sample["pos_mm"]
+
+        # Safety envelope guard
+        if abs(tilt) > 5.2:
+            self.stop_ai_tuning(f"안전 각도 초과({tilt:+.2f}°) — 즉시 중단")
+            return
+        if pos_mm <= -39.5 or pos_mm >= 26.0:
+            self.stop_ai_tuning(f"액추에이터 행정 한계 근접({pos_mm:+.1f}mm) — 즉시 중단")
+            return
+
+        if ctx["state"] == "settle_zero":
+            if not ctx["pid_sent_in_settle"]:
+                self._apply_ai_pid_live(ctx["cur_pid"], save=False, reset_i=True)
+                self.send_target(0.0)
+                ctx["pid_sent_in_settle"] = True
+            elapsed = now - ctx["state_t"]
+            tol = max(0.32, ctx["cur_pid"]["deadband"] + 0.12)
+            if abs(tilt) <= tol and abs(rate) <= 0.35:
+                if ctx["stable_since"] is None:
+                    ctx["stable_since"] = now
+            else:
+                ctx["stable_since"] = None
+
+            ready_to_step = (ctx["stable_since"] is not None and (now - ctx["stable_since"]) >= 0.40 and elapsed >= 0.60) or elapsed >= 2.6
+            if ready_to_step:
+                step_tgt = choose_safe_step_target(pos_mm, ctx["step_mag"], ctx["prefer_dir"])
+                ctx["prefer_dir"] = -ctx["prefer_dir"]
+                ctx["step_target"] = step_tgt
+                ctx["step_start_tilt"] = tilt
+                ctx["step_samples"] = []
+                ctx["state"] = "run_step"
+                ctx["state_t"] = now
+                ctx["stable_since"] = None
+                self.send_target(step_tgt)
+                p = ctx["cur_pid"]
+                self.ai_status_var.set(
+                    f"[R{ctx['round']}/{ctx['max_rounds']}] 목표 {step_tgt:+.1f}° 스텝 측정 중... (P={p['kp']:.1f} I={p['ki']:.1f} D={p['kd']:.1f})"
+                )
+            return
+
+        if ctx["state"] == "run_step":
+            elapsed = now - ctx["state_t"]
+            step_tgt = ctx["step_target"]
+            err = tilt - step_tgt
+            tol = max(0.22, ctx["cur_pid"]["deadband"] + 0.05)
+            if abs(err) <= tol and abs(rate) <= 0.25:
+                if ctx["stable_since"] is None:
+                    ctx["stable_since"] = now
+            else:
+                ctx["stable_since"] = None
+
+            settled_early = elapsed >= 2.2 and ctx["stable_since"] is not None and (now - ctx["stable_since"]) >= 0.75
+            if elapsed >= 3.2 or settled_early:
+                self._evaluate_ai_round()
+            else:
+                self.ai_status_var.set(
+                    f"[R{ctx['round']}/{ctx['max_rounds']}] 목표 {step_tgt:+.1f}° 측정 ({elapsed:.1f}/3.2s) 현재 {tilt:+.2f}°"
+                )
+
+    def _evaluate_ai_round(self):
+        ctx = self.ai_ctx
+        if not ctx:
+            return
+        r = ctx["round"]
+        cur = dict(ctx["cur_pid"])
+        m = analyze_step_response(ctx["step_samples"], ctx["step_start_tilt"], ctx["step_target"], cur["deadband"])
+
+        # Track best candidate (exclude Tyreus-Luyben P-only probe rounds)
+        score = m["score"]
+        is_probe = (ctx["mode_idx"] == 2 and ctx["tl_phase"] == "probe")
+        if not is_probe and (ctx["best"] is None or score < ctx["best"][0]):
+            ctx["best"] = (score, dict(cur), m, r)
+            self.ai_best_var.set(
+                f"최적(R{r}): P={cur['kp']:.2f} I={cur['ki']:.2f} D={cur['kd']:.2f} DB={cur['deadband']:.2f}° (점수={score:.2f})"
+            )
+            improved_tag = " [최고갱신]"
+        else:
+            improved_tag = ""
+
+        summary = (
+            f"R{r} ({ctx['step_target']:+.1f}°) P={cur['kp']:.1f} I={cur['ki']:.1f} D={cur['kd']:.1f} | "
+            f"상승={m['t_rise']:.2f}s OS={m['overshoot_pct']:.0f}% 진동={m['osc_cycles']} 오차={m['ss_err']:+.2f}° 점수={score:.2f}{improved_tag}"
+        )
+
+        mode_idx = ctx["mode_idx"]
+        done = False
+        why = ""
+        nxt = dict(cur)
+
+        if mode_idx == 2 and ctx["tl_phase"] == "probe":
+            # Tyreus-Luyben P-only oscillation probe
+            if m["osc_cycles"] >= 2.0 or m["overshoot_pct"] >= 26.0 or cur["kp"] >= 62.0:
+                ku = cur["kp"]
+                pu = m["pu_est"] if m["pu_est"] else 0.38
+                nxt = compute_tyreus_luyben_pid(ku, pu, cur["deadband"])
+                ctx["tl_phase"] = "refine"
+                why = f"임계진동 추정(Ku≈{ku:.1f}, Pu≈{pu:.2f}s) → Tyreus-Luyben 적용 후 미세조정"
+            else:
+                nxt["kp"] = min(62.0, round(cur["kp"] + 10.0, 2))
+                why = f"TL 탐색: 진동 미달 → P={cur['kp']:.0f}→{nxt['kp']:.0f} 상향"
+        else:
+            # Hybrid SIMC jump on Round 1 if helpful, otherwise Rule-Based Iterative tuning
+            if (
+                mode_idx == 0
+                and r == 1
+                and m["k_est"] is not None
+                and m["osc_cycles"] < 1.5
+                and m["overshoot_pct"] < 15.0
+                and (m["t_rise"] > 0.72 or m["reached_frac"] < 0.88)
+            ):
+                nxt = compute_simc_pid(m["k_est"], m["t_rise"], cur["deadband"])
+                why = f"SIMC 모델추정(k'={m['k_est']:.3f}°/mm) → 초기 게인 점프(P={nxt['kp']:.1f}, I={nxt['ki']:.1f}, D={nxt['kd']:.1f})"
+            else:
+                base_cur = cur
+                base_m = m
+                if ctx["best"] is not None and score > ctx["best"][0] * 1.35 and r >= 2:
+                    ctx["step_scale"] = max(0.45, ctx["step_scale"] * 0.7)
+                    base_cur = dict(ctx["best"][1])
+                    base_m = dict(ctx["best"][2])
+                    why_prefix = f"성능저하(점수 {score:.2f}>{ctx['best'][0]:.2f})→R{ctx['best'][3]} 기반 보폭×{ctx['step_scale']:.2f}; "
+                else:
+                    why_prefix = ""
+                nxt, rule_why, done = rule_based_pid_step(base_cur, base_m, ctx["step_scale"])
+                why = why_prefix + rule_why
+
+        self._append_ai_log(f"{summary} → {why}")
+
+        if done or r >= ctx["max_rounds"]:
+            end_reason = "최적 수렴 완료" if done else f"최대 라운드({ctx['max_rounds']}회) 완료"
+            self.stop_ai_tuning(end_reason, restore_target=True, completed=True)
+            return
+
+        ctx["round"] += 1
+        ctx["cur_pid"] = nxt
+        ctx["state"] = "settle_zero"
+        ctx["state_t"] = time.monotonic()
+        ctx["stable_since"] = None
+        ctx["pid_sent_in_settle"] = False
+        self._apply_ai_pid_live(nxt, save=False, reset_i=True)
+        self.send_target(0.0)
+        ctx["pid_sent_in_settle"] = True
+        self.ai_status_var.set(f"[R{ctx['round']}/{ctx['max_rounds']}] 0.0° 수평 복귀 및 다음 게인 준비 중...")
 
     def on_close(self):
         self.closing = True
