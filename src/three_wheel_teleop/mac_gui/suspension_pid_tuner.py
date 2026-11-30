@@ -395,7 +395,7 @@ class SuspensionPidTunerApp:
         self.ai_mode_var = tk.StringVar(value=AI_MODES[0])
         self.ai_strict_var = tk.StringVar(value="엄격(양방향 정밀)")
         self.ai_step_deg_var = tk.StringVar(value="1.0")
-        self.ai_rounds_var = tk.StringVar(value="10")
+        self.ai_rounds_var = tk.StringVar(value="30")
         self.ai_auto_save_var = tk.BooleanVar(value=True)
         self.ai_status_var = tk.StringVar(value="AI 대기 중 — 연결 및 PID 제어 상태에서 버튼을 누르세요")
         self.ai_best_var = tk.StringVar(value="최적 기록: 아직 없음")
@@ -610,7 +610,7 @@ class SuspensionPidTunerApp:
         ttk.Label(ai_r2, text="스텝폭(°):").pack(side="left")
         ttk.Combobox(ai_r2, textvariable=self.ai_step_deg_var, values=["0.8", "1.0", "1.2", "1.5"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(ai_r2, text="최대라운드:").pack(side="left")
-        ttk.Combobox(ai_r2, textvariable=self.ai_rounds_var, values=["8", "10", "12", "15"], state="readonly", width=4).pack(side="left", padx=(3, 8))
+        ttk.Combobox(ai_r2, textvariable=self.ai_rounds_var, values=["24", "30", "36", "45"], state="readonly", width=4).pack(side="left", padx=(3, 8))
 
         ai_r3 = ttk.Frame(ai_box)
         ai_r3.pack(fill="x", padx=8, pady=(3, 3))
@@ -1345,9 +1345,9 @@ class SuspensionPidTunerApp:
         except ValueError:
             step_mag = 1.0
         try:
-            max_rounds = max(3, min(15, int(self.ai_rounds_var.get())))
+            max_rounds = max(3, min(45, int(self.ai_rounds_var.get())))
         except ValueError:
-            max_rounds = 10
+            max_rounds = 30
 
         init_pid = self._current_pid_dict()
         if mode_idx == 2:
