@@ -257,6 +257,136 @@ def compute_tyreus_luyben_pid(ku: float, pu: float, deadband: float) -> dict[str
     }
 
 
+def build_k_scan_waypoints(max_deg: float = 3.2, step_deg: float = 0.8) -> list[float]:
+    """Build smooth bidirectional tilt waypoints (0 -> -max -> 0 -> +max -> 0) within safe ±3.5° limit."""
+    lim = max(1.2, min(3.4, float(max_deg)))
+    step = max(0.4, min(1.2, float(step_deg)))
+    neg_pts: list[float] = []
+    v = -step
+    while v >= -lim - 1e-6:
+        neg_pts.append(round(v, 2))
+        v -= step
+    if not neg_pts or abs(neg_pts[-1] + lim) > 0.15:
+        neg_pts.append(round(-lim, 2))
+
+    pos_pts: list[float] = []
+    v = step
+    while v <= lim + 1e-6:
+        pos_pts.append(round(v, 2))
+        v += step
+    if not pos_pts or abs(pos_pts[-1] - lim) > 0.15:
+        pos_pts.append(round(lim, 2))
+
+    return [0.0] + neg_pts + list(reversed(neg_pts[:-1])) + [0.0] + pos_pts + list(reversed(pos_pts[:-1])) + [0.0]
+
+
+def analyze_position_nonlinearity(segments: list[dict]) -> dict:
+    """Analyze stroke-position dependence of tilt sensitivity k'(x) = d(tilt)/d(pos_mm)."""
+    valid: list[dict] = []
+    for seg in segments:
+        dx = float(seg["pos1"]) - float(seg["pos0"])
+        dy = float(seg["tilt1"]) - float(seg["tilt0"])
+        if abs(dx) < 1.2 or (dx * dy) <= 0.0:
+            continue
+        k_val = dy / dx
+        valid.append({
+            "pos0": round(float(seg["pos0"]), 2),
+            "pos1": round(float(seg["pos1"]), 2),
+            "pos_mid": round(0.5 * (float(seg["pos0"]) + float(seg["pos1"])), 2),
+            "tilt0": round(float(seg["tilt0"]), 3),
+            "tilt1": round(float(seg["tilt1"]), 3),
+            "dx": round(dx, 2),
+            "dy": round(dy, 3),
+            "k": round(k_val, 4),
+            "dir": "extend" if dx > 0.0 else "retract",
+            "from_target": seg.get("from_target"),
+            "to_target": seg.get("to_target"),
+        })
+
+    if len(valid) < 2:
+        return {
+            "valid": False,
+            "count": len(valid),
+            "segments": valid,
+            "reason": "유효 이동 구간이 2개 미만이어서 비선형성 분석이 불가합니다.",
+        }
+
+    ks = [s["k"] for s in valid]
+    xs = [s["pos_mid"] for s in valid]
+    k_mean = sum(ks) / len(ks)
+    k_min = min(ks)
+    k_max = max(ks)
+    nonlin_pct = ((k_max - k_min) / max(1e-6, k_mean)) * 100.0
+    pos_min = min(min(s["pos0"], s["pos1"]) for s in valid)
+    pos_max = max(max(s["pos0"], s["pos1"]) for s in valid)
+
+    ret_ks = [s["k"] for s in valid if s["dir"] == "retract"]
+    ext_ks = [s["k"] for s in valid if s["dir"] == "extend"]
+    k_ret = (sum(ret_ks) / len(ret_ks)) if ret_ks else None
+    k_ext = (sum(ext_ks) / len(ext_ks)) if ext_ks else None
+    hyst_pct = (abs(k_ext - k_ret) / max(1e-6, k_mean) * 100.0) if (k_ret is not None and k_ext is not None) else 0.0
+
+    # Linear trend k(pos) = intercept + slope_per_mm * pos
+    x_mean = sum(xs) / len(xs)
+    denom = sum((x - x_mean) ** 2 for x in xs)
+    slope = (sum((x - x_mean) * (k - k_mean) for x, k in zip(xs, ks)) / denom) if denom > 1e-6 else 0.0
+    intercept = k_mean - slope * x_mean
+    slope_pct_per_10mm = (slope * 10.0 / max(1e-6, k_mean)) * 100.0
+
+    # Split covered stroke midpoints into 3 zones
+    span_lo = min(xs)
+    span_hi = max(xs)
+    span = max(1.0, span_hi - span_lo)
+    zone_names = ("수축(-) 구간", "중앙 구간", "신장(+) 구간")
+    zones = []
+    for idx, zname in enumerate(zone_names):
+        lo = span_lo + (idx / 3.0) * span
+        hi = span_lo + ((idx + 1) / 3.0) * span
+        pts = [
+            s for s in valid
+            if (lo <= s["pos_mid"] < hi) or (idx == 2 and lo <= s["pos_mid"] <= hi + 1e-6)
+        ]
+        if pts:
+            zk = sum(p["k"] for p in pts) / len(pts)
+            zpos = sum(p["pos_mid"] for p in pts) / len(pts)
+            zones.append({
+                "label": zname,
+                "lo_mm": round(lo, 1),
+                "hi_mm": round(hi, 1),
+                "pos_mid": round(zpos, 1),
+                "k_mean": round(zk, 4),
+                "rel_pct": round((zk / max(1e-6, k_mean) - 1.0) * 100.0, 1),
+                "n": len(pts),
+            })
+
+    if nonlin_pct >= 15.0:
+        recommendation = f"비선형 편차 큼({nonlin_pct:.1f}% >= 15%) → 위치별 Gain Scheduling 보정 권장"
+    elif nonlin_pct >= 8.0:
+        recommendation = f"중간 수준 비선형({nonlin_pct:.1f}%) → Gain Scheduling 적용 시 전구간 응답 균일화 가능"
+    else:
+        recommendation = f"선형에 가까움({nonlin_pct:.1f}% < 8%) → 단일 PID 게인으로 전구간 안정적"
+
+    return {
+        "valid": True,
+        "count": len(valid),
+        "pos_min": round(pos_min, 2),
+        "pos_max": round(pos_max, 2),
+        "k_mean": round(k_mean, 4),
+        "k_min": round(k_min, 4),
+        "k_max": round(k_max, 4),
+        "nonlin_pct": round(nonlin_pct, 1),
+        "k_retract": round(k_ret, 4) if k_ret is not None else None,
+        "k_extend": round(k_ext, 4) if k_ext is not None else None,
+        "hyst_pct": round(hyst_pct, 1),
+        "slope_per_mm": round(slope, 6),
+        "intercept": round(intercept, 4),
+        "slope_pct_per_10mm": round(slope_pct_per_10mm, 1),
+        "zones": zones,
+        "segments": valid,
+        "recommendation": recommendation,
+    }
+
+
 def rule_based_pid_step(
     cur: dict[str, float],
     m: dict,
@@ -401,6 +531,10 @@ class SuspensionPidTunerApp:
         self.ai_best_var = tk.StringVar(value="최적 기록: 아직 없음")
         self.ai_running = False
         self.ai_ctx = None
+        self.kscan_running = False
+        self.kscan_ctx = None
+        self.measured_nonlinearity = None
+        self.show_kscan_popup = True
         self.latest_susp_state: dict = {}
 
         # Status strings
@@ -615,9 +749,11 @@ class SuspensionPidTunerApp:
         ai_r3 = ttk.Frame(ai_box)
         ai_r3.pack(fill="x", padx=8, pady=(3, 3))
         self.ai_start_btn = ttk.Button(ai_r3, text="AI 자동 튜닝 시작", command=self.start_ai_tuning, state="disabled")
-        self.ai_start_btn.pack(side="left", padx=(0, 6))
-        self.ai_stop_btn = ttk.Button(ai_r3, text="AI 중단", command=lambda: self.stop_ai_tuning("사용자 중단"), state="disabled")
-        self.ai_stop_btn.pack(side="left", padx=(0, 6))
+        self.ai_start_btn.pack(side="left", padx=(0, 5))
+        self.kscan_btn = ttk.Button(ai_r3, text="위치별 감도(k') 측정", command=self.start_k_scan, state="disabled")
+        self.kscan_btn.pack(side="left", padx=(0, 5))
+        self.ai_stop_btn = ttk.Button(ai_r3, text="중단", command=self._stop_active_auto, state="disabled", width=6)
+        self.ai_stop_btn.pack(side="left")
 
         ttk.Label(ai_box, textvariable=self.ai_status_var, font=("AppleGothic", 9, "bold"), foreground="#0d47a1", wraplength=415).pack(anchor="w", padx=8, pady=(1, 1))
         ttk.Label(ai_box, textvariable=self.ai_best_var, font=("Menlo", 9, "bold"), foreground="#2e7d32", wraplength=415).pack(anchor="w", padx=8, pady=(0, 5))
@@ -687,6 +823,7 @@ class SuspensionPidTunerApp:
             self.reset_i_btn,
             self.tgt_go_btn,
             self.ai_start_btn,
+            self.kscan_btn,
             *self.step_btns,
         ):
             w.config(state=st)
@@ -896,6 +1033,8 @@ class SuspensionPidTunerApp:
     def stop_worker(self):
         if self.ai_running:
             self.stop_ai_tuning("워커 정지", restore_target=False)
+        if self.kscan_running:
+            self.stop_k_scan("워커 정지", restore_target=False)
         if self.proc and self.proc.poll() is None:
             try:
                 if self.proc.stdin:
@@ -1001,6 +1140,8 @@ class SuspensionPidTunerApp:
             elif mtype in ("error", "stderr"):
                 if self.ai_running:
                     self.stop_ai_tuning("통신 오류로 중단", restore_target=False)
+                if self.kscan_running:
+                    self.stop_k_scan("통신 오류로 중단", restore_target=False)
                 self.status_var.set(f"오류/중단: {msg.get('message', '')}")
                 self.running = False
                 self.start_btn.config(state="normal")
@@ -1011,6 +1152,8 @@ class SuspensionPidTunerApp:
                 if self.running:
                     if self.ai_running:
                         self.stop_ai_tuning("연결 종료됨", restore_target=False)
+                    if self.kscan_running:
+                        self.stop_k_scan("연결 종료됨", restore_target=False)
                     self.running = False
                     self.start_btn.config(state="normal")
                     self.flash_btn.config(state="normal")
@@ -1101,6 +1244,8 @@ class SuspensionPidTunerApp:
                 self.history.append(sample)
             if self.ai_running and self.ai_ctx and self.ai_ctx.get("state") == "run_step":
                 self.ai_ctx["step_samples"].append(sample)
+            if self.kscan_running and self.kscan_ctx and self.kscan_ctx.get("state") == "hold_wp":
+                self.kscan_ctx["wp_samples"].append(sample)
             self._update_step_metrics(sample)
 
     def _update_step_metrics(self, sample: dict):
@@ -1325,8 +1470,14 @@ class SuspensionPidTunerApp:
                 f"AI 테스트 반영: P={pid['kp']:.2f}, I={pid['ki']:.2f}, D={pid['kd']:.2f}, DB={pid['deadband']:.2f}°"
             )
 
+    def _stop_active_auto(self):
+        if self.ai_running:
+            self.stop_ai_tuning("사용자 중단")
+        elif self.kscan_running:
+            self.stop_k_scan("사용자 중단")
+
     def start_ai_tuning(self):
-        if not self.running or self.ai_running:
+        if not self.running or self.ai_running or self.kscan_running:
             return
         phase = self.latest_susp_state.get("phase", "connecting")
         if phase == "calibration_required":
@@ -1357,6 +1508,7 @@ class SuspensionPidTunerApp:
 
         self.ai_running = True
         self.ai_start_btn.config(state="disabled")
+        self.kscan_btn.config(state="disabled")
         self.ai_stop_btn.config(state="normal")
         self.err_msg_var.set("")
         self.ai_best_var.set("최적 기록: 탐색 진행 중...")
@@ -1401,8 +1553,10 @@ class SuspensionPidTunerApp:
         self.ai_ctx = None
         if self.running:
             self.ai_start_btn.config(state="normal")
+            self.kscan_btn.config(state="normal")
         else:
             self.ai_start_btn.config(state="disabled")
+            self.kscan_btn.config(state="disabled")
         self.ai_stop_btn.config(state="disabled")
 
         if ctx and restore_target and self.running:
@@ -1430,6 +1584,8 @@ class SuspensionPidTunerApp:
     def _ai_tick(self):
         if self.ai_running and self.ai_ctx and self.running:
             self._step_ai_machine()
+        elif self.kscan_running and self.kscan_ctx and self.running:
+            self._step_k_scan()
         if not self.closing:
             self.root.after(100, self._ai_tick)
 
@@ -1641,6 +1797,307 @@ class SuspensionPidTunerApp:
         self.send_target(0.0)
         ctx["pid_sent_in_settle"] = True
         self.ai_status_var.set(f"[R{ctx['round']}/{ctx['max_rounds']}] 0.0° 수평 복귀 및 다음 게인 준비 중...")
+
+    def start_k_scan(self):
+        if not self.running or self.ai_running or self.kscan_running:
+            return
+        phase = self.latest_susp_state.get("phase", "connecting")
+        if phase == "calibration_required":
+            self.err_msg_var.set("감도 측정 불가: 먼저 '캘리브레이션 적용'을 완료하세요.")
+            return
+        if phase not in ("paused", "maintaining"):
+            self.err_msg_var.set(f"감도 측정 불가: 현재 상태({phase})에서는 시작할 수 없습니다.")
+            return
+
+        waypoints = build_k_scan_waypoints(max_deg=3.2, step_deg=0.8)
+        self.kscan_running = True
+        self.ai_start_btn.config(state="disabled")
+        self.kscan_btn.config(state="disabled")
+        self.ai_stop_btn.config(state="normal")
+        self.err_msg_var.set("")
+        self.ai_best_var.set("감도 측정: 구간별 k'(°/mm) 자동 스캔 진행 중...")
+
+        self.kscan_ctx = {
+            "state": "wait_maintaining" if phase == "paused" else "hold_wp",
+            "state_t": time.monotonic(),
+            "stable_since": None,
+            "queue": list(waypoints[1:]),
+            "cur_tgt": waypoints[0],
+            "total_wps": len(waypoints),
+            "done_wps": 0,
+            "wp_samples": [],
+            "prev_plateau": None,
+            "segments": [],
+        }
+
+        self._append_ai_log(f"=== 위치별 감도(k'=Δ각도/Δ위치) 자동 스캔 시작 ({len(waypoints)}포인트, 안전범위 ±3.2°) ===")
+        if phase == "paused":
+            self.ai_status_var.set("감도 스캔 준비: 'PID 제어 시작' 명령 전송 중...")
+            self._send_cmd("susp_restart")
+        else:
+            self.send_target(waypoints[0])
+            self.ai_status_var.set(f"[감도 스캔 1/{len(waypoints)}] 기준점 {waypoints[0]:+.1f}° 안정화 중...")
+
+    def stop_k_scan(self, reason: str = "중단됨", restore_target: bool = True):
+        ctx = self.kscan_ctx
+        self.kscan_running = False
+        self.kscan_ctx = None
+        if self.running:
+            self.ai_start_btn.config(state="normal")
+            self.kscan_btn.config(state="normal")
+        else:
+            self.ai_start_btn.config(state="disabled")
+            self.kscan_btn.config(state="disabled")
+        self.ai_stop_btn.config(state="disabled")
+
+        if ctx and restore_target and self.running and self.latest_susp_state.get("phase") == "maintaining":
+            self.send_target(0.0)
+        if ctx:
+            self._append_ai_log(f"=== 감도 스캔 종료: {reason} ===")
+        self.ai_status_var.set(f"감도 스캔: {reason}")
+
+    def _step_k_scan(self):
+        ctx = self.kscan_ctx
+        if not ctx:
+            return
+        now = time.monotonic()
+        phase = self.latest_susp_state.get("phase", "unknown")
+        sample = getattr(self, "latest_sample", None)
+
+        if ctx["state"] == "wait_maintaining":
+            if phase == "maintaining":
+                ctx["state"] = "hold_wp"
+                ctx["state_t"] = now
+                ctx["stable_since"] = None
+                ctx["wp_samples"] = []
+                self.send_target(ctx["cur_tgt"])
+                self.ai_status_var.set(f"[감도 스캔 1/{ctx['total_wps']}] 기준점 {ctx['cur_tgt']:+.1f}° 안정화 중...")
+                return
+            if now - ctx["state_t"] > 3.5 or phase in ("calibration_required", "exited"):
+                self.stop_k_scan("PID 제어 시작 실패/상태 오류")
+                return
+            return
+
+        if phase != "maintaining":
+            self.stop_k_scan(f"제어 중단됨 (phase={phase})", restore_target=True)
+            return
+        if not sample or (now - sample.get("wall_t", now)) > 1.5:
+            if now - ctx["state_t"] > 2.5:
+                self.stop_k_scan("텔레메트리 수신 지연")
+            return
+
+        tilt = sample["tilt"]
+        rate = sample["rate"]
+        pos_mm = sample["pos_mm"]
+
+        if abs(tilt) > 5.2:
+            self.stop_k_scan(f"안전 각도 초과({tilt:+.2f}°) — 즉시 중단")
+            return
+        if pos_mm <= -39.5 or pos_mm >= 26.0:
+            self.stop_k_scan(f"액추에이터 행정 한계 근접({pos_mm:+.1f}mm) — 즉시 중단")
+            return
+
+        elapsed = now - ctx["state_t"]
+        tgt = ctx["cur_tgt"]
+        db = sample.get("deadband", 0.2)
+        tol = max(0.30, db + 0.12)
+        if abs(tilt - tgt) <= tol and abs(rate) <= 0.25:
+            if ctx["stable_since"] is None:
+                ctx["stable_since"] = now
+        else:
+            ctx["stable_since"] = None
+
+        settled = ctx["stable_since"] is not None and (now - ctx["stable_since"]) >= 0.35 and elapsed >= 0.85
+        still_timeout = elapsed >= 2.6 and abs(rate) <= 0.35
+        hard_timeout = elapsed >= 3.2
+        if not (settled or still_timeout or hard_timeout):
+            self.ai_status_var.set(
+                f"[감도 스캔 {ctx['done_wps'] + 1}/{ctx['total_wps']}] 목표 {tgt:+.1f}° ({elapsed:.1f}s) 현재={tilt:+.2f}°, 위치={pos_mm:+.1f}mm"
+            )
+            return
+
+        tail = ctx["wp_samples"][-min(8, len(ctx["wp_samples"])):] if ctx["wp_samples"] else [sample]
+        avg_pos = sum(s["pos_mm"] for s in tail) / len(tail)
+        avg_tilt = sum(s["tilt"] for s in tail) / len(tail)
+        cur_plateau = (tgt, avg_pos, avg_tilt)
+
+        if ctx["prev_plateau"] is not None:
+            p_tgt, p_pos, p_tilt = ctx["prev_plateau"]
+            seg = {
+                "from_target": p_tgt,
+                "to_target": tgt,
+                "pos0": p_pos,
+                "pos1": avg_pos,
+                "tilt0": p_tilt,
+                "tilt1": avg_tilt,
+            }
+            ctx["segments"].append(seg)
+            dx = avg_pos - p_pos
+            dy = avg_tilt - p_tilt
+            if abs(dx) >= 1.2 and (dx * dy) > 0.0:
+                k_seg = dy / dx
+                dir_lbl = "신장+" if dx > 0 else "수축-"
+                self._append_ai_log(
+                    f"  스캔구간 [{p_pos:+.1f}→{avg_pos:+.1f}mm ({dir_lbl})]: Δx={dx:+.2f}mm, Δθ={dy:+.2f}° → k'={k_seg:.4f}°/mm"
+                )
+
+        ctx["prev_plateau"] = cur_plateau
+        ctx["done_wps"] += 1
+
+        # Prune remaining waypoints safely if near stroke boundaries or duplicating current target
+        while ctx["queue"]:
+            nxt_w = ctx["queue"][0]
+            need_mm = abs(nxt_w - tgt) / 0.14 + 1.5
+            if nxt_w < tgt and (pos_mm - need_mm) <= -38.5:
+                skipped = ctx["queue"].pop(0)
+                self._append_ai_log(f"  수축 한계 보호({pos_mm:+.1f}mm, 여유부족) → {skipped:+.1f}° 스텝 생략")
+                continue
+            if nxt_w > tgt and (pos_mm + need_mm) >= 24.5:
+                skipped = ctx["queue"].pop(0)
+                self._append_ai_log(f"  신장 한계 보호({pos_mm:+.1f}mm, 여유부족) → {skipped:+.1f}° 스텝 생략")
+                continue
+            if abs(nxt_w - tgt) < 1e-4:
+                ctx["queue"].pop(0)
+                continue
+            break
+
+        if not ctx["queue"]:
+            self._finish_k_scan()
+            return
+
+        nxt_tgt = ctx["queue"].pop(0)
+        ctx["cur_tgt"] = nxt_tgt
+        ctx["state_t"] = now
+        ctx["stable_since"] = None
+        ctx["wp_samples"] = []
+        self.send_target(nxt_tgt)
+        self.ai_status_var.set(f"[감도 스캔 {ctx['done_wps'] + 1}/{ctx['total_wps']}] 목표 {nxt_tgt:+.1f}° 이동 중...")
+
+    def _finish_k_scan(self):
+        ctx = self.kscan_ctx
+        if not ctx:
+            return
+        segments = list(ctx["segments"])
+        res = analyze_position_nonlinearity(segments)
+        self.measured_nonlinearity = res
+
+        self.kscan_running = False
+        self.kscan_ctx = None
+        if self.running:
+            self.ai_start_btn.config(state="normal")
+            self.kscan_btn.config(state="normal")
+            if self.latest_susp_state.get("phase") == "maintaining":
+                self.send_target(0.0)
+        else:
+            self.ai_start_btn.config(state="disabled")
+            self.kscan_btn.config(state="disabled")
+        self.ai_stop_btn.config(state="disabled")
+
+        if not res.get("valid"):
+            msg = res.get("reason", "측정 데이터 부족")
+            self.ai_status_var.set(f"감도 스캔 실패: {msg}")
+            self._append_ai_log(f"=== 감도 스캔 실패: {msg} ===")
+            return
+
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        json_path = LOG_DIR / f"nonlinearity_{stamp}.json"
+        csv_path = LOG_DIR / f"nonlinearity_{stamp}.csv"
+        json_path.write_text(json.dumps(res, indent=2, ensure_ascii=False))
+        with csv_path.open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["from_target", "to_target", "pos0_mm", "pos1_mm", "pos_mid_mm", "dx_mm", "dy_deg", "k_deg_per_mm", "dir"])
+            for s in res["segments"]:
+                w.writerow([s["from_target"], s["to_target"], s["pos0"], s["pos1"], s["pos_mid"], s["dx"], s["dy"], s["k"], s["dir"]])
+
+        summary_line = (
+            f"감도 측정({res['pos_min']:+.1f}~{res['pos_max']:+.1f}mm): 평균 {res['k_mean']:.4f}°/mm "
+            f"(범위 {res['k_min']:.4f}~{res['k_max']:.4f}, 비선형 ±{res['nonlin_pct']/2:.1f}% / 폭 {res['nonlin_pct']:.1f}%, 히스테리시스 {res['hyst_pct']:.1f}%)"
+        )
+        self.ai_best_var.set(summary_line)
+        self.ai_status_var.set(f"감도 스캔 완료: {res['recommendation']}")
+        self._append_ai_log(f"=== {summary_line} ===")
+        self._append_ai_log(
+            f"  추세: 10mm당 {res['slope_pct_per_10mm']:+.1f}% 변화 | 수축평균={res['k_retract']} | 신장평균={res['k_extend']}"
+        )
+        for z in res["zones"]:
+            self._append_ai_log(
+                f"  · {z['label']} ({z['lo_mm']:+.1f}~{z['hi_mm']:+.1f}mm, 중심 {z['pos_mid']:+.1f}mm): "
+                f"k'={z['k_mean']:.4f}°/mm (평균대비 {z['rel_pct']:+.1f}%, n={z['n']})"
+            )
+        self._append_ai_log(f"  판정: {res['recommendation']} | 저장: {csv_path.name}")
+
+        if self.show_kscan_popup:
+            self._show_nonlinearity_popup(res)
+
+    def _show_nonlinearity_popup(self, res: dict):
+        win = tk.Toplevel(self.root)
+        win.title("위치별 서스펜션 감도 k'(x) 측정 결과")
+        win.geometry("680x440")
+        hdr = (
+            f"측정 범위: {res['pos_min']:+.1f} ~ {res['pos_max']:+.1f} mm  |  "
+            f"평균 k' = {res['k_mean']:.4f} °/mm  |  비선형 폭 = {res['nonlin_pct']:.1f}%  |  히스테리시스 = {res['hyst_pct']:.1f}%"
+        )
+        ttk.Label(win, text=hdr, font=("AppleGothic", 10, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
+        ttk.Label(win, text=f"판정: {res['recommendation']}", font=("AppleGothic", 9, "bold"), foreground="#0d47a1").pack(anchor="w", padx=10, pady=(0, 6))
+
+        cv = tk.Canvas(win, bg="#ffffff", highlightthickness=1, highlightbackground="#cccccc")
+        cv.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        def draw(_e=None):
+            cv.delete("all")
+            w = max(360, cv.winfo_width())
+            h = max(240, cv.winfo_height())
+            ml, mr, mt, mb = 60, 24, 24, 38
+            pw = max(20, w - ml - mr)
+            ph = max(20, h - mt - mb)
+            segs = res["segments"]
+            xs = [s["pos_mid"] for s in segs]
+            ks = [s["k"] for s in segs]
+            x_lo = min(xs) - 2.0
+            x_hi = max(xs) + 2.0
+            k_lo = max(0.02, min(ks) * 0.85)
+            k_hi = max(ks) * 1.15
+
+            def px(xv: float) -> float:
+                return ml + ((xv - x_lo) / max(1e-6, x_hi - x_lo)) * pw
+
+            def py(kv: float) -> float:
+                return mt + ((k_hi - kv) / max(1e-6, k_hi - k_lo)) * ph
+
+            cv.create_rectangle(ml, mt, ml + pw, mt + ph, outline="#cccccc")
+            y_mean = py(res["k_mean"])
+            cv.create_line(ml, y_mean, ml + pw, y_mean, fill="#777777", dash=(5, 3))
+            cv.create_text(ml + pw - 4, y_mean - 8, text=f"평균 {res['k_mean']:.4f}", anchor="e", font=("Menlo", 8), fill="#555555")
+
+            # Linear trend line
+            y_t0 = py(res["intercept"] + res["slope_per_mm"] * x_lo)
+            y_t1 = py(res["intercept"] + res["slope_per_mm"] * x_hi)
+            cv.create_line(px(x_lo), y_t0, px(x_hi), y_t1, fill="#2e7d32", width=2, dash=(3, 3))
+
+            for idx in range(5):
+                frac = idx / 4.0
+                kv = k_lo + frac * (k_hi - k_lo)
+                yv = py(kv)
+                cv.create_line(ml, yv, ml + pw, yv, fill="#f2f2f2")
+                cv.create_text(ml - 6, yv, text=f"{kv:.3f}", anchor="e", font=("Menlo", 8))
+
+                xv = x_lo + frac * (x_hi - x_lo)
+                xp = px(xv)
+                cv.create_line(xp, mt, xp, mt + ph, fill="#f2f2f2")
+                cv.create_text(xp, mt + ph + 14, text=f"{xv:+.1f}mm", font=("Menlo", 8))
+
+            for s in segs:
+                cx = px(s["pos_mid"])
+                cy = py(s["k"])
+                col = "#1565c0" if s["dir"] == "retract" else "#ef6c00"
+                cv.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, fill=col, outline="")
+
+            cv.create_text(ml + 8, mt + 10, text="파랑: 수축(-) 방향  |  주황: 신장(+) 방향  |  초록점선: 선형 추세", anchor="w", font=("AppleGothic", 8, "bold"))
+
+        cv.bind("<Configure>", draw)
+        win.after(60, draw)
+        ttk.Button(win, text="닫기", command=win.destroy).pack(pady=(0, 8))
 
     def on_close(self):
         self.closing = True
