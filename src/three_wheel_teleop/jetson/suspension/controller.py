@@ -18,7 +18,7 @@ class Controller:
     fast_threshold_deg: float = 0.8
     fast_max_speed: float = 35.2
     deadband: float = 0.2
-    hold_hysteresis_deg: float = 0.16
+    hold_hysteresis_deg: float = 0.08
     hold_entry_rate_deg_s: float = 1.6
     i_limit_mm_s: float = 10.0
     gs_enabled: bool = False
@@ -197,33 +197,40 @@ if __name__ == '__main__':
                         max_after = max(max_after, abs(err))
                 assert max_after <= 0.25, f"Oscillation pid=({kp},{ki},{kd}) spd={spd} init={init} max={max_after}"
 
+    # Verify hold hysteresis wake-up (0.12 + 0.08 = 0.20 deg)
+    c_hold = Controller(kp=28.0, ki=0.0, kd=1.8, deadband=0.12)
+    assert c_hold.update(0.05, 0.0, 0.0, 0.01, 0.0, True) == 0.0 and c_hold.in_hold is True
+    assert c_hold.update(0.18, 0.0, 0.0, 0.01, 0.0, True) == 0.0 and c_hold.in_hold is True
+    assert c_hold.update(0.21, 0.0, 0.0, 0.01, 0.0, True) < 0.0 and c_hold.in_hold is False
+
     # Asymmetric DC actuator (min_duty jump + 100ms delay + 0.01deg IMU quantization) oscillation-free check (50Hz & 100Hz)
     for step_div, dt_ctrl in ((2, 0.02), (1, 0.01)):
-        for init in (-2.0, -0.8, 1.5, 3.0):
-            c_dc = Controller(kp=18.0, ki=0.0, kd=1.0, deadband=0.20, fast_max_speed=35.2)
-            pos = 0.0
-            dbuf = [0.0] * 10
-            rate_f = 0.0
-            prev_q = round(init, 2)
-            late_errs = []
-            v_cmd = 0.0
-            for k in range(800):
-                dpos = dbuf.pop(0)
-                dbuf.append(pos)
-                q_r = round(init + 0.19 * dpos, 2)
-                deriv = (q_r - prev_q) / 0.01
-                prev_q = q_r
-                rate_f += (0.01 / 0.07) * (deriv - rate_f)
-                if k % step_div == 0:
-                    v_cmd = c_dc.update(q_r, rate_f, pos, dt_ctrl, 0.0, True)
-                if abs(v_cmd) < 0.55:
-                    vp = 0.0
-                elif v_cmd > 0:
-                    vp = 7.0 + (v_cmd - 0.55) * (25.0 - 7.0) / (35.2 - 0.55)
-                else:
-                    vp = -(15.0 + (-v_cmd - 0.55) * (35.2 - 15.0) / (35.2 - 0.55))
-                pos += vp * 0.01
-                if k >= 400:
-                    late_errs.append(q_r)
-            assert max(late_errs) - min(late_errs) <= 0.05, f"DC limit cycle dt={dt_ctrl} init={init}: p2p={max(late_errs)-min(late_errs)}"
+        for kp_dc, kd_dc, db_dc in ((18.0, 1.0, 0.20), (28.0, 1.8, 0.12)):
+            for init in (-2.0, -0.8, 1.5, 3.0):
+                c_dc = Controller(kp=kp_dc, ki=0.0, kd=kd_dc, deadband=db_dc, fast_max_speed=35.2)
+                pos = 0.0
+                dbuf = [0.0] * 10
+                rate_f = 0.0
+                prev_q = round(init, 2)
+                late_errs = []
+                v_cmd = 0.0
+                for k in range(800):
+                    dpos = dbuf.pop(0)
+                    dbuf.append(pos)
+                    q_r = round(init + 0.19 * dpos, 2)
+                    deriv = (q_r - prev_q) / 0.01
+                    prev_q = q_r
+                    rate_f += (0.01 / 0.07) * (deriv - rate_f)
+                    if k % step_div == 0:
+                        v_cmd = c_dc.update(q_r, rate_f, pos, dt_ctrl, 0.0, True)
+                    if abs(v_cmd) < 0.55:
+                        vp = 0.0
+                    elif v_cmd > 0:
+                        vp = 7.0 + (v_cmd - 0.55) * (25.0 - 7.0) / (35.2 - 0.55)
+                    else:
+                        vp = -(15.0 + (-v_cmd - 0.55) * (35.2 - 15.0) / (35.2 - 0.55))
+                    pos += vp * 0.01
+                    if k >= 400:
+                        late_errs.append(q_r)
+                assert max(late_errs) - min(late_errs) <= 0.05, f"DC limit cycle dt={dt_ctrl} kp={kp_dc} init={init}: p2p={max(late_errs)-min(late_errs)}"
     print('Offline checks passed: 200mm bounds + PID + Gain Scheduling + anti-windup + oscillation-free (50Hz/100Hz, 15-35.2 mm/s)')
