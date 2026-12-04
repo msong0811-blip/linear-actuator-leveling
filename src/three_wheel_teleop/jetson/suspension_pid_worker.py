@@ -43,20 +43,102 @@ def read_suspension(susp_proc):
             "returncode": susp_proc.returncode,
             "pause_reason": f"Suspension process exited ({susp_proc.returncode})",
         }
-    return data if isinstance(data, dict) else {"phase": "connecting", "pause_reason": "Connecting to Arduino/IMU..."}
+    return data if isinstance(data, dict) else {"phase": "connecting", "pause_reason": "Connecting to Pico/IMU..."}
 
 
 def main():
     if "--check" in sys.argv:
-        sys.path.insert(0, str(SUSP_DIR.parent / "pico_wh_setup/python_lib"))
+        pico_lib = SUSP_DIR.parent / "pico_wh_setup/python_lib"
+        if pico_lib.exists():
+            sys.path.insert(0, str(pico_lib))
+        sys.path.insert(0, str(SUSP_DIR))
+        import serial
         from serial.tools import list_ports
+        from pico_actuator import PicoActuator, find_pico_port
+
         ports = list(list_ports.comports())
-        motor = next((p for p in ports if p.vid == 0x0403 and p.pid == 0x6001 and p.serial_number in ("A5069RR4", "A5069RR4A")), None)
-        imu = next((p for p in ports if p.vid == 0x10C4 and p.pid == 0xEA60 and p.serial_number == "0001"), None)
-        if not motor or not imu:
-            emit({"type": "error", "message": f"Missing device (motor={bool(motor)}, imu={bool(imu)})"})
+        motor = find_pico_port()
+        imu_usb = next((p for p in ports if p.vid == 0x10C4 and p.pid == 0xEA60 and p.serial_number == "0001"), None)
+        if not motor:
+            emit({"type": "error", "message": f"Missing Pico W device (pico={bool(motor)}, usb_imu={bool(imu_usb)})"})
             return 2
-        emit({"type": "check_ok", "motor": motor.device, "imu": imu.device})
+
+        try:
+            imu_cfg = json.loads((SUSP_DIR / "imu_config.json").read_text()) if (SUSP_DIR / "imu_config.json").exists() else {}
+        except (OSError, ValueError):
+            imu_cfg = {}
+        rot180 = bool(imu_cfg.get("rotate_180_z", True))
+
+        imu_desc = "pico:UART1(GP8/GP9)"
+        imu_streaming = False
+        imu_sample = None
+        as5600_ok = False
+        as5600_mag = 0
+
+        # Primary: check Pico W + UART1 IMU + AS5600
+        act = None
+        try:
+            act = PicoActuator(port=motor.device)
+            act.connect(timeout=4.0)
+            end = time.monotonic() + 0.6
+            while time.monotonic() < end:
+                act.pump()
+                if act.imu_angles is not None and act.stat_count > 0:
+                    break
+                time.sleep(0.01)
+            as5600_mag = int(act.mag)
+            as5600_ok = (act.i2c_err == 0 and act.mag > 0)
+            if act.imu_angles is not None:
+                imu_streaming = True
+                r, p, y = act.imu_angles
+                if rot180:
+                    y = ((y + 180.0 + 180.0) % 360.0) - 180.0
+                    imu_sample = [round(-r, 2), round(-p, 2), round(y, 2)]
+                else:
+                    imu_sample = [round(r, 2), round(p, 2), round(y, 2)]
+        except Exception as e:
+            emit({"type": "error", "message": f"Pico check failed: {e}"})
+            return 2
+        finally:
+            if act is not None:
+                try:
+                    act.close()
+                except Exception:
+                    pass
+
+        # Fallback: optional CP2102 USB IMU if Pico UART1 not streaming
+        if not imu_streaming and imu_usb is not None:
+            try:
+                s = serial.Serial()
+                s.port = imu_usb.device
+                s.baudrate = 115200
+                s.timeout = 0.05
+                s.dtr = False
+                s.rts = False
+                s.open()
+                end = time.monotonic() + 0.30
+                buf = b""
+                while time.monotonic() < end:
+                    buf += s.read(s.in_waiting or 64)
+                    if b"*" in buf and b"\n" in buf:
+                        imu_streaming = True
+                        imu_desc = imu_usb.device
+                        break
+                s.close()
+            except Exception:
+                pass
+
+        emit({
+            "type": "check_ok",
+            "pico": motor.device,
+            "motor": motor.device,
+            "imu": imu_desc,
+            "imu_streaming": imu_streaming,
+            "imu_rotate_180_z": rot180,
+            "imu_sample": imu_sample,
+            "as5600_ok": as5600_ok,
+            "as5600_mag": as5600_mag,
+        })
         return 0
 
     susp_proc = None
@@ -124,13 +206,16 @@ def main():
                     stop_flag = True
                     break
                 elif mtype == "susp_calibrate":
+                    auto_home = bool(msg.get("auto_home", "retraction_mm" not in msg or "extension_mm" not in msg))
                     payload = {
                         "id": secrets.token_hex(12),
-                        "retraction_mm": float(msg["retraction_mm"]),
-                        "extension_mm": float(msg["extension_mm"]),
+                        "auto_home": auto_home,
                         "motor_power_on_confirmed": bool(msg.get("motor_power_on_confirmed")),
                         "physically_level_confirmed": bool(msg.get("physically_level_confirmed")),
                     }
+                    if not auto_home:
+                        payload["retraction_mm"] = float(msg["retraction_mm"])
+                        payload["extension_mm"] = float(msg["extension_mm"])
                     if msg.get("current_tilt_deg") is not None:
                         payload["current_tilt_deg"] = float(msg["current_tilt_deg"])
                     write_susp_request("CALIBRATE", payload)
@@ -141,8 +226,12 @@ def main():
                 elif mtype == "susp_invalidate":
                     write_susp_request("INVALIDATE", {})
                 elif mtype == "susp_speed":
-                    spd = max(5.0, min(60.0, float(msg["max_speed_mm_s"])))
+                    spd = max(5.0, min(35.2, float(msg["max_speed_mm_s"])))
                     write_susp_request("SPEED", {"max_speed_mm_s": spd})
+                elif mtype == "susp_feedback":
+                    mode = str(msg.get("mode", "auto")).strip().lower()
+                    if mode in ("auto", "encoder", "estimated"):
+                        write_susp_request("FEEDBACK", {"mode": mode})
                 elif mtype == "susp_pid":
                     payload = {
                         "kp": max(0.0, min(80.0, float(msg.get("kp", 20.0)))),
@@ -159,7 +248,7 @@ def main():
                     if "gs_slope" in msg:
                         payload["gs_slope"] = max(-0.01, min(0.01, float(msg["gs_slope"])))
                     if "gs_pos_ref" in msg:
-                        payload["gs_pos_ref"] = max(-45.0, min(35.0, float(msg["gs_pos_ref"])))
+                        payload["gs_pos_ref"] = max(-180.0, min(180.0, float(msg["gs_pos_ref"])))
                     write_susp_request("PID", payload)
                 elif mtype == "susp_target":
                     tgt = max(-3.5, min(3.5, float(msg.get("target_tilt_deg", 0.0))))

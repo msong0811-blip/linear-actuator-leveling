@@ -31,7 +31,7 @@ class TeleopApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("3륜 차량 + 액티브 서스펜션 통합 테스트 조종기 (Jetson: minseong)")
-        self.root.geometry("720x915")
+        self.root.geometry("740x950")
         self.root.resizable(False, False)
 
         self.proc = None
@@ -44,13 +44,13 @@ class TeleopApp:
 
         self.front_limit_var = tk.DoubleVar(value=10.0)
         self.susp_speed_var = tk.DoubleVar(value=30.0)
-        self.fw_max_speed = 20.0
+        self.fw_max_speed = 35.2
         self.last_sent_susp_speed = None
+        self.fb_mode_var = tk.StringVar(value="auto")
+        self.last_sent_fb_mode = None
         self.require_susp_var = tk.BooleanVar(value=False)
 
-        self.retract_var = tk.StringVar(value="45.0")
-        self.extend_var = tk.StringVar(value="25.0")
-        self.sum_var = tk.StringVar(value="합계: 70.0 mm")
+        self.auto_limits_var = tk.StringVar(value="여유 스트로크: 자동 측정 (최소 수축 → 수평 이동, 총 200.0 mm)")
         self.motor_power_var = tk.BooleanVar(value=False)
         self.cal_mode_var = tk.StringVar(value="measure")
         self.current_tilt_var = tk.StringVar(value="0.0")
@@ -73,8 +73,6 @@ class TeleopApp:
 
         self._build_ui()
         self._bind_keys()
-        self.retract_var.trace_add("write", lambda *_: self._update_sum_label())
-        self.extend_var.trace_add("write", lambda *_: self._update_sum_label())
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(50, self._tick_tx)
         self.root.after(50, self._tick_rx)
@@ -92,7 +90,7 @@ class TeleopApp:
         self.start_btn.pack(side="left", padx=(0, 8))
         self.stop_btn = ttk.Button(btns, text="전체 정지 / 토크 해제 (Esc/Q)", command=self.stop_worker, state="disabled")
         self.stop_btn.pack(side="left", padx=(0, 8))
-        self.flash_btn = ttk.Button(btns, text="고속 펌웨어(60mm/s) Arduino 업로드", command=self.flash_firmware)
+        self.flash_btn = ttk.Button(btns, text="Pico/IMU 장치 점검", command=self.check_devices)
         self.flash_btn.pack(side="right")
 
         spd = ttk.LabelFrame(self.root, text="주행 속도 설정 (260mm : 120mm 비율 자동 연동)")
@@ -156,10 +154,10 @@ class TeleopApp:
         self.tilt_canvas.pack(side="right", padx=(10, 0))
         self._draw_tilt_gauge(0.0, active=False)
 
-        susp = ttk.LabelFrame(self.root, text="액티브 서스펜션 (리니어 액추에이터 + IMU 수평 유지)")
+        susp = ttk.LabelFrame(self.root, text="액티브 서스펜션 (Pico + MDD10A + AS5600 200mm DC 액추에이터 + IMU)")
         susp.pack(fill="x", **pad)
         ttk.Label(susp, textvariable=self.susp_phase_var, font=("AppleGothic", 11, "bold")).pack(anchor="w", padx=8, pady=(4, 2))
-        ttk.Label(susp, textvariable=self.susp_tel_var, font=("Menlo", 11)).pack(anchor="w", padx=8, pady=2)
+        ttk.Label(susp, textvariable=self.susp_tel_var, font=("Menlo", 10)).pack(anchor="w", padx=8, pady=2)
         ttk.Label(susp, textvariable=self.susp_pid_var, font=("Menlo", 10, "bold"), foreground="#1565c0").pack(anchor="w", padx=8, pady=(0, 2))
         ttk.Label(susp, textvariable=self.susp_err_var, foreground="#c62828", font=("AppleGothic", 10, "bold")).pack(anchor="w", padx=8)
 
@@ -172,11 +170,11 @@ class TeleopApp:
         ttk.Scale(
             susp_spd_ctrl,
             from_=5.0,
-            to=60.0,
+            to=35.2,
             variable=self.susp_speed_var,
             command=lambda *_: self._on_susp_speed_change(),
         ).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        for val in (10, 20, 30, 40, 50, 60):
+        for val in (10, 15, 20, 25, 30, 35):
             ttk.Button(
                 susp_spd_ctrl,
                 text=f"{val}",
@@ -187,11 +185,7 @@ class TeleopApp:
 
         cal_row = ttk.Frame(susp)
         cal_row.pack(fill="x", padx=8, pady=4)
-        ttk.Label(cal_row, text="줄임여유(mm):").pack(side="left")
-        ttk.Entry(cal_row, textvariable=self.retract_var, width=7).pack(side="left", padx=(3, 10))
-        ttk.Label(cal_row, text="늘림여유(mm):").pack(side="left")
-        ttk.Entry(cal_row, textvariable=self.extend_var, width=7).pack(side="left", padx=(3, 10))
-        ttk.Label(cal_row, textvariable=self.sum_var, font=("AppleGothic", 10, "bold")).pack(side="left")
+        ttk.Label(cal_row, textvariable=self.auto_limits_var, font=("AppleGothic", 10, "bold"), foreground="#1565c0").pack(side="left", anchor="w")
 
         chk_row = ttk.Frame(susp)
         chk_row.pack(fill="x", padx=8, pady=2)
@@ -201,9 +195,21 @@ class TeleopApp:
         ttk.Label(chk_row, text="(+들림 / -숙임)").pack(side="left", padx=(0, 8))
         ttk.Radiobutton(chk_row, text="기존 기준 유지", variable=self.cal_mode_var, value="saved").pack(side="left")
 
+        fb_row = ttk.Frame(susp)
+        fb_row.pack(fill="x", padx=8, pady=2)
+        ttk.Label(fb_row, text="위치 피드백:").pack(side="left", padx=(0, 6))
+        for val, lbl in (("auto", "자동(AS5600/추정)"), ("encoder", "AS5600 엔코더"), ("estimated", "추정위치")):
+            ttk.Radiobutton(
+                fb_row,
+                text=lbl,
+                variable=self.fb_mode_var,
+                value=val,
+                command=self._on_fb_mode_change,
+            ).pack(side="left", padx=(0, 8))
+
         susp_btns = ttk.Frame(susp)
         susp_btns.pack(fill="x", padx=8, pady=(4, 6))
-        self.cal_btn = ttk.Button(susp_btns, text="캘리브레이션 적용", command=self.send_susp_calibrate, state="disabled")
+        self.cal_btn = ttk.Button(susp_btns, text="자동 캘리브레이션", command=self.send_susp_calibrate, state="disabled")
         self.cal_btn.pack(side="left", padx=(0, 6))
         self.susp_start_btn = ttk.Button(susp_btns, text="수평 유지 시작", command=lambda: self._send_susp_cmd("susp_restart"), state="disabled")
         self.susp_start_btn.pack(side="left", padx=(0, 6))
@@ -238,11 +244,8 @@ class TeleopApp:
     def _update_susp_speed_label(self):
         sel = round(self.susp_speed_var.get(), 1)
         eff = min(sel, self.fw_max_speed)
-        if sel > self.fw_max_speed + 0.05:
-            hint = f"실제 제한: {eff:.0f} mm/s (상단 '고속 펌웨어 업로드' 누르면 {sel:.0f} mm/s 적용)"
-        else:
-            hint = f"실제 적용: {eff:.0f} mm/s (0.8° 초과 시 고속 작동, 0.8° 이하 기존 정밀 모드)"
-        self.susp_spd_label.config(text=f"서스펜션 속도 선택: {sel:.0f} mm/s  |  {hint}")
+        hint = f"실제 적용: {eff:.1f} mm/s (DC 최대 {self.fw_max_speed:.1f} mm/s · 0.8° 초과 시 고속 작동)"
+        self.susp_spd_label.config(text=f"서스펜션 속도 선택: {sel:.1f} mm/s  |  {hint}")
 
     def _send_susp_speed_if_needed(self, force: bool = False):
         sel = round(self.susp_speed_var.get(), 1)
@@ -250,13 +253,15 @@ class TeleopApp:
             self.last_sent_susp_speed = sel
             self._write_json({"type": "susp_speed", "max_speed_mm_s": sel})
 
-    def _update_sum_label(self):
-        try:
-            total = float(self.retract_var.get()) + float(self.extend_var.get())
-            ok = abs(total - 70.0) <= 0.02
-            self.sum_var.set(f"합계: {total:.1f} mm ({'정상' if ok else '70.0 mm 맞춰야 함'})")
-        except ValueError:
-            self.sum_var.set("합계: 숫자 입력 필요")
+    def _on_fb_mode_change(self):
+        self._focus_main()
+        self._send_fb_mode_if_needed()
+
+    def _send_fb_mode_if_needed(self, force: bool = False):
+        mode = self.fb_mode_var.get()
+        if self.running and (force or self.last_sent_fb_mode != mode):
+            self.last_sent_fb_mode = mode
+            self._write_json({"type": "susp_feedback", "mode": mode})
 
     def _bind_keys(self):
         self.root.bind_all("<KeyPress>", self._on_key_press)
@@ -340,6 +345,7 @@ class TeleopApp:
         self._set_susp_buttons_enabled(True)
         self.running = True
         self.last_sent_susp_speed = None
+        self.last_sent_fb_mode = None
         self.proc = subprocess.Popen(
             ["ssh", "-o", "BatchMode=yes", SSH_HOST, f"python3 -u {REMOTE_SCRIPT}"],
             stdin=subprocess.PIPE,
@@ -352,23 +358,29 @@ class TeleopApp:
         threading.Thread(target=self._stderr_thread, args=(self.proc.stderr,), daemon=True).start()
         self.root.focus_set()
 
-    def flash_firmware(self):
+    def check_devices(self):
         if self.running or self.flashing:
             return
         self.flashing = True
         self.start_btn.config(state="disabled")
         self.flash_btn.config(state="disabled")
-        self.status_var.set("Arduino 고속 펌웨어(최대 60 mm/s) 업로드 중...")
+        self.status_var.set("Jetson Pico W / IMU 장치 연결 점검 중...")
         self.susp_err_var.set("")
 
         def worker():
             res = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", SSH_HOST, "python3 ~/three_wheel_teleop_20261127/upload_firmware.py"],
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    SSH_HOST,
+                    "python3 ~/three_wheel_teleop_20261127/suspension_pid_worker.py --check",
+                ],
                 capture_output=True,
                 text=True,
             )
             self.rx_queue.put({
-                "type": "flash_done",
+                "type": "check_done",
                 "returncode": res.returncode,
                 "stdout": res.stdout.strip(),
                 "stderr": res.stderr.strip(),
@@ -433,22 +445,17 @@ class TeleopApp:
 
     def send_susp_calibrate(self):
         self._focus_main()
-        try:
-            ret = float(self.retract_var.get())
-            ext = float(self.extend_var.get())
-        except ValueError:
-            self.susp_err_var.set("입력 오류: 줄임여유/늘림여유에 숫자를 입력하세요.")
-            return
         payload = {
             "type": "susp_calibrate",
-            "retraction_mm": ret,
-            "extension_mm": ext,
+            "auto_home": True,
             "motor_power_on_confirmed": bool(self.motor_power_var.get()),
             "physically_level_confirmed": False,
         }
         if self.cal_mode_var.get() == "measure":
             try:
                 tilt = float(self.current_tilt_var.get())
+                if not math.isfinite(tilt):
+                    raise ValueError
             except ValueError:
                 self.susp_err_var.set("입력 오류: 현재 앞뒤 기울기에 숫자를 입력하세요.")
                 return
@@ -499,8 +506,11 @@ class TeleopApp:
         phase = s.get("phase", "unknown")
         reason = s.get("pause_reason") or ""
         phase_map = {
-            "connecting": "연결 중 (Arduino/IMU 초기화)",
-            "calibration_required": "캘리브레이션 필요 (줄임/늘림여유 입력 후 적용)",
+            "connecting": "연결 중 (Pico/IMU 초기화)",
+            "calibration_required": "캘리브레이션 필요 (현재각 입력 후 '자동 캘리브레이션')",
+            "homing_ref": "자동 캘리브레이션 1/3 (수평 기준각 측정)",
+            "homing_retract": "자동 캘리브레이션 2/3 (최소 위치까지 수축 중)",
+            "homing_level": "자동 캘리브레이션 3/3 (수평 이동 및 줄임여유 측정 중)",
             "paused": "준비/정지됨 (수평 유지 시작 가능)",
             "maintaining": "수평 유지 가동 중 (ACTIVE)",
             "pausing": "정지 중...",
@@ -513,6 +523,27 @@ class TeleopApp:
         board = s.get("board")
         ref_roll = s.get("reference_roll")
         err_deg = s.get("error_deg")
+
+        lims = s.get("limits_mm")
+        if phase == "homing_ref":
+            self.auto_limits_var.set("자동 측정 (1/3): 정지 상태 IMU 수평 기준 측정 중...")
+        elif phase == "homing_retract":
+            self.auto_limits_var.set("자동 측정 (2/3): 최소 위치까지 수축하여 하한 탐색 중...")
+        elif phase == "homing_level":
+            p_mm = float(board.get("pos_mm", 0.0)) if isinstance(board, dict) else 0.0
+            self.auto_limits_var.set(f"자동 측정 (3/3): 수평(0°) 이동 중 — 측정 줄임여유 {p_mm:.1f} mm")
+        elif isinstance(lims, (list, tuple)) and len(lims) == 2 and (
+            (isinstance(board, dict) and board.get("ref") == 1) or phase in ("maintaining", "paused")
+        ):
+            try:
+                lo_v, hi_v = float(lims[0]), float(lims[1])
+                self.auto_limits_var.set(
+                    f"자동 측정 완료: 줄임여유 {abs(lo_v):.1f} mm  |  늘임여유 {hi_v:.1f} mm (총 {abs(lo_v) + hi_v:.1f} mm)"
+                )
+            except (TypeError, ValueError):
+                pass
+        elif phase in ("calibration_required", "connecting"):
+            self.auto_limits_var.set("여유 스트로크: 자동 측정 (최소 수축 → 수평 이동, 총 200.0 mm)")
 
         if isinstance(imu, list) and len(imu) >= 2:
             tilt_deg = err_deg if err_deg is not None else ((imu[0] - ref_roll) if ref_roll is not None else imu[0])
@@ -542,9 +573,16 @@ class TeleopApp:
             self._update_susp_speed_label()
 
         if isinstance(board, dict):
-            pos_mm = board.get("pos", 0) / 160.0
+            pos_mm = float(board["pos_mm"]) if "pos_mm" in board else (board.get("pos", 0) / 160.0)
             vel = s.get("requested_velocity_mm_s", 0.0)
-            board_str = f"액추에이터 위치={pos_mm:+.2f}mm ({board.get('pos', 0)}p, ref={board.get('ref', 0)})  |  명령속도={vel:+.1f}mm/s"
+            fb_src = board.get("fb_source", "-")
+            pwm_pct = board.get("pwm_pct", 0.0)
+            mag = board.get("mag", 0)
+            md_tag = "" if board.get("md", False) else "(미감지)"
+            board_str = (
+                f"액추에이터 위치={pos_mm:+.2f}mm ({fb_src}, ref={board.get('ref', 0)})  |  "
+                f"속도={vel:+.1f}mm/s  |  PWM={pwm_pct:.0f}%  |  MAG={mag}{md_tag}"
+            )
         else:
             board_str = "액추에이터: 연결 대기 중"
         self.susp_tel_var.set(board_str)
@@ -557,9 +595,9 @@ class TeleopApp:
         self.susp_err_var.set(cal_err)
 
     def _format_pid_text(self, gains: dict, source: str = "저장값", gs_scale=None) -> str:
-        kp = float(gains.get("kp", 20.0))
+        kp = float(gains.get("kp", 18.0))
         ki = float(gains.get("ki", 0.0))
-        kd = float(gains.get("kd", 3.0))
+        kd = float(gains.get("kd", 1.0))
         db = float(gains.get("deadband", 0.2))
         gs_txt = ""
         if gains.get("gs_enabled"):
@@ -590,7 +628,7 @@ class TeleopApp:
                     if isinstance(data, dict) and data:
                         self.rx_queue.put({"type": "pid_config_saved", "gains": data, "default": False})
                     else:
-                        self.rx_queue.put({"type": "pid_config_saved", "gains": {"kp": 20.0, "ki": 0.0, "kd": 3.0, "deadband": 0.2}, "default": True})
+                        self.rx_queue.put({"type": "pid_config_saved", "gains": {"kp": 18.0, "ki": 0.0, "kd": 1.0, "deadband": 0.2}, "default": True})
             except Exception:
                 self.rx_queue.put({"type": "pid_config_saved", "gains": None, "default": False})
 
@@ -614,19 +652,31 @@ class TeleopApp:
             elif mtype == "ready":
                 self.status_var.set("활성화 완료! W/S 전후진 · A/D 조향 · C 직진복귀 · Space 정지")
                 self._send_susp_speed_if_needed(force=True)
-            elif mtype == "flash_done":
+                self._send_fb_mode_if_needed(force=True)
+            elif mtype == "check_done":
                 self.flashing = False
                 if not self.running:
                     self.start_btn.config(state="normal")
                     self.flash_btn.config(state="normal")
                 if msg.get("returncode") == 0:
-                    self.fw_max_speed = 60.0
-                    self._update_susp_speed_label()
-                    self.status_var.set("Arduino 고속 펌웨어(60mm/s) 업로드 완료! 이제 '연결 및 모터 활성화'를 누르세요")
+                    try:
+                        info = json.loads(msg.get("stdout", "").splitlines()[-1])
+                    except Exception:
+                        info = {}
+                    pico_p = info.get("pico", info.get("motor", "-"))
+                    imu_p = info.get("imu", "-")
+                    imu_live = info.get("imu_streaming", False)
+                    as_ok = info.get("as5600_ok", False)
+                    as_mag = info.get("as5600_mag", 0)
+                    imu_msg = "스트리밍 정상" if imu_live else "스트리밍 미수신(IMU 배선/전원 확인)"
+                    as_msg = f"AS5600 정상(MAG={as_mag})" if as_ok else "AS5600 미감지"
+                    self.status_var.set(f"장치 점검 완료: Pico={pico_p}, IMU={imu_p} ({imu_msg}), {as_msg}")
+                    if not imu_live:
+                        self.susp_err_var.set("참고: Pico 연결은 정상이나 IMU 각도 데이터가 아직 수신되지 않습니다 (UART1 배선/전원 확인).")
                 else:
-                    err = msg.get("stderr") or msg.get("stdout") or "업로드 실패"
-                    self.status_var.set("Arduino 펌웨어 업로드 실패")
-                    self.susp_err_var.set(err.splitlines()[-1][:120])
+                    err = msg.get("stderr") or msg.get("stdout") or "장치 점검 실패"
+                    self.status_var.set("Pico/IMU 장치 점검 실패")
+                    self.susp_err_var.set(err.splitlines()[-1][:140])
             elif mtype == "state":
                 self.cmd_var.set(
                     f"앞 목표: {msg['cmd_front_rpm']:+.2f} RPM  |  뒤 목표: {msg['cmd_rear_rpm']:+.2f} RPM  |  조향: {msg['steer_deg']:+.1f}° (goal {msg['steer_goal']})"

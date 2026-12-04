@@ -18,9 +18,9 @@ REMOTE_SCRIPT = "~/three_wheel_teleop_20261127/suspension_pid_worker.py"
 LOG_DIR = Path.home() / "pid_tuning_logs"
 
 PID_SPECS = [
-    ("kp", "P (Kp)", 0.0, 80.0, 0.5, 20.0, "mm/s/°"),
+    ("kp", "P (Kp)", 0.0, 80.0, 0.5, 18.0, "mm/s/°"),
     ("ki", "I (Ki)", 0.0, 30.0, 0.1, 0.0, "mm/s/°·s"),
-    ("kd", "D (Kd)", 0.0, 20.0, 0.1, 3.0, "mm/s/(°/s)"),
+    ("kd", "D (Kd)", 0.0, 20.0, 0.1, 1.0, "mm/s/(°/s)"),
     ("deadband", "Deadband", 0.05, 1.0, 0.01, 0.20, "°"),
 ]
 
@@ -209,12 +209,18 @@ def analyze_step_response(samples: list[dict], start_tilt: float, target_tilt: f
     }
 
 
-def choose_safe_step_target(pos_mm: float, step_mag: float = 1.0, prefer_dir: int = 1) -> float:
-    """Pick +step_mag or -step_mag while keeping safe margin inside [-41.8, +28.2] mm."""
+def choose_safe_step_target(
+    pos_mm: float,
+    step_mag: float = 1.0,
+    prefer_dir: int = 1,
+    limits_mm: tuple[float, float] = (-100.0, 100.0),
+) -> float:
+    """Pick +step_mag or -step_mag while keeping safe margin inside calibrated limits_mm."""
+    lo, hi = float(limits_mm[0]), float(limits_mm[1])
     mag = max(0.5, min(2.0, float(step_mag)))
     need_mm = mag / 0.14 + 5.0
-    can_pos = (28.2 - pos_mm) >= need_mm
-    can_neg = (pos_mm - (-41.8)) >= need_mm
+    can_pos = (hi - pos_mm) >= need_mm
+    can_neg = (pos_mm - lo) >= need_mm
     if prefer_dir >= 0:
         if can_pos:
             return round(mag, 2)
@@ -225,7 +231,7 @@ def choose_safe_step_target(pos_mm: float, step_mag: float = 1.0, prefer_dir: in
             return round(-mag, 2)
         if can_pos:
             return round(mag, 2)
-    return round(0.6 if (28.2 - pos_mm) > (pos_mm + 41.8) else -0.6, 2)
+    return round(0.6 if (hi - pos_mm) > (pos_mm - lo) else -0.6, 2)
 
 
 def compute_simc_pid(k_est: float, t_rise: float, deadband: float) -> dict[str, float]:
@@ -485,8 +491,8 @@ class SuspensionPidTunerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("서스펜션 모터 PID 게인 튜닝 프로그램 (Jetson: minseong)")
-        self.root.geometry("1240x870")
-        self.root.minsize(1060, 760)
+        self.root.geometry("1260x900")
+        self.root.minsize(1060, 780)
 
         self.proc = None
         self.rx_queue: queue.Queue = queue.Queue()
@@ -495,13 +501,13 @@ class SuspensionPidTunerApp:
         self.closing = False
         self.paused_plot = False
 
-        self.fw_max_speed = 20.0
+        self.fw_max_speed = 35.2
         self.susp_speed_var = tk.DoubleVar(value=30.0)
         self.last_sent_susp_speed = None
+        self.fb_mode_var = tk.StringVar(value="auto")
+        self.last_sent_fb_mode = None
 
-        self.retract_var = tk.StringVar(value="45.0")
-        self.extend_var = tk.StringVar(value="25.0")
-        self.sum_var = tk.StringVar(value="합계: 70.0 mm")
+        self.auto_limits_var = tk.StringVar(value="여유 스트로크: 자동 측정 (최소 수축 → 수평 이동, 총 200.0 mm)")
         self.motor_power_var = tk.BooleanVar(value=False)
         self.cal_mode_var = tk.StringVar(value="measure")
         self.current_tilt_var = tk.StringVar(value="0.0")
@@ -561,8 +567,6 @@ class SuspensionPidTunerApp:
 
         self._build_ui()
         self._bind_keys()
-        self.retract_var.trace_add("write", lambda *_: self._update_sum_label())
-        self.extend_var.trace_add("write", lambda *_: self._update_sum_label())
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(50, self._tick_rx)
         self.root.after(100, self._redraw_plots)
@@ -580,7 +584,7 @@ class SuspensionPidTunerApp:
         self.start_btn.pack(side="left", padx=(0, 6))
         self.stop_btn = ttk.Button(btn_bar, text="연결 종료 / 정지 (Esc/Q)", command=self.stop_worker, state="disabled")
         self.stop_btn.pack(side="left", padx=(0, 6))
-        self.flash_btn = ttk.Button(btn_bar, text="고속 펌웨어(60mm/s) 업로드", command=self.flash_firmware)
+        self.flash_btn = ttk.Button(btn_bar, text="장치 점검 (Pico/IMU)", command=self.check_devices)
         self.flash_btn.pack(side="right")
 
         # Main 2-column paned/grid layout
@@ -600,18 +604,14 @@ class SuspensionPidTunerApp:
 
     def _build_left_controls(self, parent: ttk.Frame):
         # 1. Status & Calibration
-        cal_box = ttk.LabelFrame(parent, text="1. 서스펜션 상태 및 캘리브레이션")
+        cal_box = ttk.LabelFrame(parent, text="1. 서스펜션 상태 및 캘리브레이션 (200mm DC + Pico)")
         cal_box.pack(fill="x", pady=(0, 6))
         ttk.Label(cal_box, textvariable=self.phase_var, font=("AppleGothic", 10, "bold")).pack(anchor="w", padx=8, pady=(4, 2))
         ttk.Label(cal_box, textvariable=self.err_msg_var, foreground="#c62828", font=("AppleGothic", 9, "bold")).pack(anchor="w", padx=8)
 
         r1 = ttk.Frame(cal_box)
         r1.pack(fill="x", padx=8, pady=2)
-        ttk.Label(r1, text="줄임여유(mm):").pack(side="left")
-        ttk.Entry(r1, textvariable=self.retract_var, width=6).pack(side="left", padx=(2, 8))
-        ttk.Label(r1, text="늘림여유(mm):").pack(side="left")
-        ttk.Entry(r1, textvariable=self.extend_var, width=6).pack(side="left", padx=(2, 8))
-        ttk.Label(r1, textvariable=self.sum_var, font=("AppleGothic", 9, "bold")).pack(side="left")
+        ttk.Label(r1, textvariable=self.auto_limits_var, font=("AppleGothic", 9, "bold"), foreground="#1565c0").pack(side="left", anchor="w")
 
         r2 = ttk.Frame(cal_box)
         r2.pack(fill="x", padx=8, pady=2)
@@ -620,9 +620,21 @@ class SuspensionPidTunerApp:
         ttk.Entry(r2, textvariable=self.current_tilt_var, width=5).pack(side="left", padx=(2, 6))
         ttk.Radiobutton(r2, text="기존 기준 유지", variable=self.cal_mode_var, value="saved").pack(side="left")
 
+        r2b = ttk.Frame(cal_box)
+        r2b.pack(fill="x", padx=8, pady=2)
+        ttk.Label(r2b, text="위치 피드백:").pack(side="left", padx=(0, 4))
+        for val, lbl in (("auto", "자동(AS5600/추정)"), ("encoder", "엔코더"), ("estimated", "추정")):
+            ttk.Radiobutton(
+                r2b,
+                text=lbl,
+                variable=self.fb_mode_var,
+                value=val,
+                command=self._on_fb_mode_change,
+            ).pack(side="left", padx=(0, 6))
+
         r3 = ttk.Frame(cal_box)
         r3.pack(fill="x", padx=8, pady=(4, 6))
-        self.cal_btn = ttk.Button(r3, text="캘리브레이션 적용", command=self.send_calibrate, state="disabled")
+        self.cal_btn = ttk.Button(r3, text="자동 캘리브레이션", command=self.send_calibrate, state="disabled")
         self.cal_btn.pack(side="left", padx=(0, 4))
         self.susp_start_btn = ttk.Button(r3, text="PID 제어 시작", command=lambda: self._send_cmd("susp_restart"), state="disabled")
         self.susp_start_btn.pack(side="left", padx=(0, 4))
@@ -641,11 +653,11 @@ class SuspensionPidTunerApp:
         ttk.Scale(
             spd_row,
             from_=5.0,
-            to=60.0,
+            to=35.2,
             variable=self.susp_speed_var,
             command=lambda *_: self._on_speed_change(),
         ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        for val in (10, 20, 30, 50, 60):
+        for val in (10, 15, 20, 25, 30, 35):
             ttk.Button(spd_row, text=str(val), width=3, command=lambda v=val: self._set_speed_preset(v)).pack(side="left", padx=1)
         self._update_speed_label()
 
@@ -691,9 +703,9 @@ class SuspensionPidTunerApp:
         self.reset_i_btn = ttk.Button(pid_btn2, text="적분(I) 초기화", command=lambda: self.send_pid(save=False, reset_i=True), state="disabled")
         self.reset_i_btn.pack(side="left", padx=(0, 4))
         ttk.Button(pid_btn2, text="보드값 불러오기", command=self._pull_board_pid).pack(side="left", padx=(0, 4))
-        ttk.Button(pid_btn2, text="기본(20/0/3)", command=lambda: self._apply_preset(20.0, 0.0, 3.0, 0.20)).pack(side="left", padx=2)
-        ttk.Button(pid_btn2, text="강화(28/2/3.5)", command=lambda: self._apply_preset(28.0, 2.0, 3.5, 0.15)).pack(side="left", padx=2)
-        ttk.Button(pid_btn2, text="완만(15/0/4)", command=lambda: self._apply_preset(15.0, 0.0, 4.0, 0.20)).pack(side="left", padx=2)
+        ttk.Button(pid_btn2, text="기본(18/0/1.0)", command=lambda: self._apply_preset(18.0, 0.0, 1.0, 0.20)).pack(side="left", padx=2)
+        ttk.Button(pid_btn2, text="안정(14/0/0.8)", command=lambda: self._apply_preset(14.0, 0.0, 0.8, 0.22)).pack(side="left", padx=2)
+        ttk.Button(pid_btn2, text="응답(22/0/1.2)", command=lambda: self._apply_preset(22.0, 0.0, 1.2, 0.20)).pack(side="left", padx=2)
 
         gs_row = ttk.Frame(pid_box)
         gs_row.pack(fill="x", padx=8, pady=(2, 1))
@@ -843,14 +855,6 @@ class SuspensionPidTunerApp:
         if not enabled:
             self.ai_stop_btn.config(state="disabled")
 
-    def _update_sum_label(self):
-        try:
-            total = float(self.retract_var.get()) + float(self.extend_var.get())
-            ok = abs(total - 70.0) <= 0.02
-            self.sum_var.set(f"합계: {total:.1f} mm ({'정상' if ok else '70.0 맞춰야 함'})")
-        except ValueError:
-            self.sum_var.set("합계: 숫자 입력 필요")
-
     def _set_speed_preset(self, val: float):
         self.susp_speed_var.set(float(val))
         self._on_speed_change()
@@ -862,13 +866,33 @@ class SuspensionPidTunerApp:
     def _update_speed_label(self):
         sel = round(self.susp_speed_var.get(), 1)
         eff = min(sel, self.fw_max_speed)
-        self.spd_label.config(text=f"선택 속도: {sel:.0f} mm/s  |  실제 제한: {eff:.0f} mm/s (펌웨어 상한 {self.fw_max_speed:.0f} mm/s)")
+        self.spd_label.config(text=f"선택 속도: {sel:.1f} mm/s  |  실제 제한: {eff:.1f} mm/s (DC 상한 {self.fw_max_speed:.1f} mm/s)")
 
     def _send_speed_if_needed(self, force: bool = False):
         sel = round(self.susp_speed_var.get(), 1)
         if self.running and (force or self.last_sent_susp_speed != sel):
             self.last_sent_susp_speed = sel
             self._write_json({"type": "susp_speed", "max_speed_mm_s": sel})
+
+    def _on_fb_mode_change(self):
+        self._send_fb_mode_if_needed()
+
+    def _send_fb_mode_if_needed(self, force: bool = False):
+        mode = self.fb_mode_var.get()
+        if self.running and (force or self.last_sent_fb_mode != mode):
+            self.last_sent_fb_mode = mode
+            self._write_json({"type": "susp_feedback", "mode": mode})
+
+    def _get_limits_mm(self) -> tuple[float, float]:
+        lims = self.latest_susp_state.get("limits_mm")
+        if isinstance(lims, (list, tuple)) and len(lims) == 2:
+            try:
+                lo, hi = float(lims[0]), float(lims[1])
+                if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
+                    return lo, hi
+            except (TypeError, ValueError):
+                pass
+        return -100.0, 100.0
 
     def _on_pid_scale(self, key: str):
         if self._updating_pid_widgets:
@@ -945,7 +969,7 @@ class SuspensionPidTunerApp:
         if "gs_slope" in cfg:
             self.gs_slope_var.set(max(-0.01, min(0.01, float(cfg.get("gs_slope", 0.0)))))
         if "gs_pos_ref" in cfg:
-            self.gs_pos_ref_var.set(max(-45.0, min(35.0, float(cfg.get("gs_pos_ref", 0.0)))))
+            self.gs_pos_ref_var.set(max(-180.0, min(180.0, float(cfg.get("gs_pos_ref", 0.0)))))
         self._update_gs_info_label()
 
     def _current_gs_dict(self) -> dict:
@@ -953,7 +977,7 @@ class SuspensionPidTunerApp:
             "gs_enabled": bool(self.gs_enabled_var.get()),
             "gs_k_ref": round(max(0.05, min(0.50, float(self.gs_k_ref_var.get()))), 4),
             "gs_slope": round(max(-0.01, min(0.01, float(self.gs_slope_var.get()))), 6),
-            "gs_pos_ref": round(max(-45.0, min(35.0, float(self.gs_pos_ref_var.get()))), 2),
+            "gs_pos_ref": round(max(-180.0, min(180.0, float(self.gs_pos_ref_var.get()))), 2),
         }
 
     def _update_gs_info_label(self):
@@ -1074,7 +1098,7 @@ class SuspensionPidTunerApp:
     def start_worker(self):
         if self.running or self.flashing:
             return
-        self.status_var.set("Jetson 서스펜션 단독 연결 중 (Arduino + IMU 초기화)...")
+        self.status_var.set("Jetson 서스펜션 단독 연결 중 (Pico + IMU 초기화)...")
         self.err_msg_var.set("")
         self.save_note_var.set("")
         self.start_btn.config(state="disabled")
@@ -1083,6 +1107,7 @@ class SuspensionPidTunerApp:
         self._set_controls_enabled(True)
         self.running = True
         self.last_sent_susp_speed = None
+        self.last_sent_fb_mode = None
         self._synced_initial_pid = False
         self.t0_local = time.monotonic()
         self.history.clear()
@@ -1099,23 +1124,29 @@ class SuspensionPidTunerApp:
         threading.Thread(target=self._reader_thread, args=(self.proc.stdout,), daemon=True).start()
         threading.Thread(target=self._stderr_thread, args=(self.proc.stderr,), daemon=True).start()
 
-    def flash_firmware(self):
+    def check_devices(self):
         if self.running or self.flashing:
             return
         self.flashing = True
         self.start_btn.config(state="disabled")
         self.flash_btn.config(state="disabled")
-        self.status_var.set("Arduino 고속 펌웨어(최대 60 mm/s) 업로드 중...")
+        self.status_var.set("Jetson Pico W / IMU 장치 연결 점검 중...")
         self.err_msg_var.set("")
 
         def worker():
             res = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", SSH_HOST, "python3 ~/three_wheel_teleop_20261127/upload_firmware.py"],
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    SSH_HOST,
+                    "python3 ~/three_wheel_teleop_20261127/suspension_pid_worker.py --check",
+                ],
                 capture_output=True,
                 text=True,
             )
             self.rx_queue.put({
-                "type": "flash_done",
+                "type": "check_done",
                 "returncode": res.returncode,
                 "stdout": res.stdout.strip(),
                 "stderr": res.stderr.strip(),
@@ -1159,22 +1190,17 @@ class SuspensionPidTunerApp:
         self._write_json({"type": cmd_type})
 
     def send_calibrate(self):
-        try:
-            ret = float(self.retract_var.get())
-            ext = float(self.extend_var.get())
-        except ValueError:
-            self.err_msg_var.set("입력 오류: 줄임여유/늘림여유에 숫자를 입력하세요.")
-            return
         payload = {
             "type": "susp_calibrate",
-            "retraction_mm": ret,
-            "extension_mm": ext,
+            "auto_home": True,
             "motor_power_on_confirmed": bool(self.motor_power_var.get()),
             "physically_level_confirmed": False,
         }
         if self.cal_mode_var.get() == "measure":
             try:
                 tilt = float(self.current_tilt_var.get())
+                if not math.isfinite(tilt):
+                    raise ValueError
             except ValueError:
                 self.err_msg_var.set("입력 오류: 현재각(°)에 숫자를 입력하세요.")
                 return
@@ -1211,19 +1237,31 @@ class SuspensionPidTunerApp:
             if mtype == "ready":
                 self.status_var.set("서스펜션 단독 연결 완료 — 캘리브레이션 후 'PID 제어 시작'을 누르세요")
                 self._send_speed_if_needed(force=True)
-            elif mtype == "flash_done":
+                self._send_fb_mode_if_needed(force=True)
+            elif mtype == "check_done":
                 self.flashing = False
                 if not self.running:
                     self.start_btn.config(state="normal")
                     self.flash_btn.config(state="normal")
                 if msg.get("returncode") == 0:
-                    self.fw_max_speed = 60.0
-                    self._update_speed_label()
-                    self.status_var.set("고속 펌웨어(60mm/s) 업로드 완료!")
+                    try:
+                        info = json.loads(msg.get("stdout", "").splitlines()[-1])
+                    except Exception:
+                        info = {}
+                    pico_p = info.get("pico", info.get("motor", "-"))
+                    imu_p = info.get("imu", "-")
+                    imu_live = info.get("imu_streaming", False)
+                    as_ok = info.get("as5600_ok", False)
+                    as_mag = info.get("as5600_mag", 0)
+                    imu_msg = "스트리밍 정상" if imu_live else "스트리밍 미수신(IMU 배선/전원 확인)"
+                    as_msg = f"AS5600 정상(MAG={as_mag})" if as_ok else "AS5600 미감지"
+                    self.status_var.set(f"장치 점검 완료: Pico={pico_p}, IMU={imu_p} ({imu_msg}), {as_msg}")
+                    if not imu_live:
+                        self.err_msg_var.set("참고: Pico 연결은 정상이나 IMU 각도 데이터가 아직 수신되지 않습니다 (UART1 배선/전원 확인).")
                 else:
-                    err = msg.get("stderr") or msg.get("stdout") or "업로드 실패"
-                    self.status_var.set("펌웨어 업로드 실패")
-                    self.err_msg_var.set(err.splitlines()[-1][:120])
+                    err = msg.get("stderr") or msg.get("stdout") or "장치 점검 실패"
+                    self.status_var.set("Pico/IMU 장치 점검 실패")
+                    self.err_msg_var.set(err.splitlines()[-1][:140])
             elif mtype == "state":
                 s = msg.get("suspension") or {}
                 t_rel = msg.get("t")
@@ -1262,8 +1300,11 @@ class SuspensionPidTunerApp:
         phase = s.get("phase", "unknown")
         reason = s.get("pause_reason") or ""
         phase_map = {
-            "connecting": "연결 중 (Arduino/IMU 초기화)",
-            "calibration_required": "캘리브레이션 필요 (줄임/늘림여유 적용)",
+            "connecting": "연결 중 (Pico/IMU 초기화)",
+            "calibration_required": "캘리브레이션 필요 (현재각 입력 후 '자동 캘리브레이션')",
+            "homing_ref": "자동 캘리브레이션 1/3 (수평 기준각 측정)",
+            "homing_retract": "자동 캘리브레이션 2/3 (최소 위치까지 수축 중)",
+            "homing_level": "자동 캘리브레이션 3/3 (수평 이동 및 줄임여유 측정 중)",
             "paused": "준비/정지됨 ('PID 제어 시작' 가능)",
             "maintaining": "PID 수평 제어 가동 중 (ACTIVE)",
             "pausing": "정지 중...",
@@ -1273,6 +1314,28 @@ class SuspensionPidTunerApp:
         cal_err = s.get("calibration_error") or s.get("stop_reason") or ""
         if cal_err:
             self.err_msg_var.set(cal_err)
+
+        board_now = s.get("board")
+        lims = s.get("limits_mm")
+        if phase == "homing_ref":
+            self.auto_limits_var.set("자동 측정 (1/3): 정지 상태 IMU 수평 기준 측정 중...")
+        elif phase == "homing_retract":
+            self.auto_limits_var.set("자동 측정 (2/3): 최소 위치까지 수축하여 하한 탐색 중...")
+        elif phase == "homing_level":
+            p_mm = float(board_now.get("pos_mm", 0.0)) if isinstance(board_now, dict) else 0.0
+            self.auto_limits_var.set(f"자동 측정 (3/3): 수평(0°) 이동 중 — 측정 줄임여유 {p_mm:.1f} mm")
+        elif isinstance(lims, (list, tuple)) and len(lims) == 2 and (
+            (isinstance(board_now, dict) and board_now.get("ref") == 1) or phase in ("maintaining", "paused")
+        ):
+            try:
+                lo_v, hi_v = float(lims[0]), float(lims[1])
+                self.auto_limits_var.set(
+                    f"자동 측정 완료: 줄임여유 {abs(lo_v):.1f} mm  |  늘임여유 {hi_v:.1f} mm (총 {abs(lo_v) + hi_v:.1f} mm)"
+                )
+            except (TypeError, ValueError):
+                pass
+        elif phase in ("calibration_required", "connecting"):
+            self.auto_limits_var.set("여유 스트로크: 자동 측정 (최소 수축 → 수평 이동, 총 200.0 mm)")
 
         fw_cap = s.get("fw_max_speed_mm_s")
         if isinstance(fw_cap, (int, float)) and fw_cap > 0 and abs(float(fw_cap) - self.fw_max_speed) > 0.05:
@@ -1316,7 +1379,14 @@ class SuspensionPidTunerApp:
             else:
                 tilt = float(imu[0])
             err = float(s.get("error_deg")) if s.get("error_deg") is not None else (tilt - target)
-            pos_mm = (board.get("pos", 0) / 160.0) if isinstance(board, dict) else 0.0
+            if isinstance(board, dict):
+                pos_mm = float(board["pos_mm"]) if "pos_mm" in board else (board.get("pos", 0) / 160.0)
+                fb_src = board.get("fb_source", "-")
+                pwm_pct = float(board.get("pwm_pct", 0.0) or 0.0)
+            else:
+                pos_mm = 0.0
+                fb_src = "-"
+                pwm_pct = 0.0
 
             gs_active = bool((pid_gains or {}).get("gs_enabled", self.gs_enabled_var.get()))
             gs_str = f"  |  GS×{self.latest_gs_scale:.2f}" if gs_active else ""
@@ -1324,7 +1394,7 @@ class SuspensionPidTunerApp:
                 f"현재각: {tilt:+.2f}°  |  목표각: {target:+.2f}°  |  오차: {err:+.2f}°  |  각속도: {rate:+.2f}°/s"
             )
             self.telemetry_pid_var.set(
-                f"P={p_t:+.1f}  I={i_t:+.1f}  D={d_t:+.1f} mm/s  |  명령속도={vel:+.1f} mm/s  |  위치={pos_mm:+.2f} mm{gs_str}"
+                f"P={p_t:+.1f}  I={i_t:+.1f}  D={d_t:+.1f} mm/s  |  속도={vel:+.1f} mm/s  |  위치={pos_mm:+.2f}mm({fb_src}, {pwm_pct:.0f}%){gs_str}"
             )
 
             sample = {
@@ -1510,8 +1580,9 @@ class SuspensionPidTunerApp:
         t_start = t_end - win
         vis = [s for s in samples if s["t"] >= t_start]
 
-        v_lim = max(20.0, float(self.susp_speed_var.get()), 60.0 if any(abs(s["vel"]) > 30 for s in vis) else 30.0)
-        p_min, p_max = -45.0, 35.0
+        v_lim = max(15.0, min(35.2, float(self.susp_speed_var.get())), 35.2 if any(abs(s["vel"]) > 20 for s in vis) else 25.0)
+        lo_lim, hi_lim = self._get_limits_mm()
+        p_min, p_max = lo_lim - 2.0, hi_lim + 2.0
 
         def x_of(t_val: float) -> float:
             return ml + ((t_val - t_start) / win) * pw
@@ -1531,9 +1602,10 @@ class SuspensionPidTunerApp:
         for vv in (-v_lim, -v_lim / 2.0, 0.0, v_lim / 2.0, v_lim):
             py = y_vel(vv)
             c.create_line(ml, py, ml + pw, py, fill="#f3f3f3")
-            c.create_text(ml - 6, py, text=f"{vv:+.0f}", anchor="e", font=("Menlo", 8), fill="#2e7d32")
+            c.create_text(ml - 6, py, text=f"{vv:+.1f}" if abs(vv) == v_lim else f"{vv:+.0f}", anchor="e", font=("Menlo", 8), fill="#2e7d32")
 
-        for pp in (-40.0, -20.0, 0.0, 20.0):
+        for idx in range(5):
+            pp = lo_lim + (hi_lim - lo_lim) * (idx / 4.0)
             py = y_pos(pp)
             c.create_text(ml + pw + 6, py, text=f"{pp:+.0f}mm", anchor="w", font=("Menlo", 8), fill="#ef6c00")
 
@@ -1730,10 +1802,11 @@ class SuspensionPidTunerApp:
         pos_mm = sample["pos_mm"]
 
         # Safety envelope guard
+        lo_lim, hi_lim = self._get_limits_mm()
         if abs(tilt) > 5.2:
             self.stop_ai_tuning(f"안전 각도 초과({tilt:+.2f}°) — 즉시 중단")
             return
-        if pos_mm <= -39.5 or pos_mm >= 26.0:
+        if pos_mm <= lo_lim + 2.3 or pos_mm >= hi_lim - 2.3:
             self.stop_ai_tuning(f"액추에이터 행정 한계 근접({pos_mm:+.1f}mm) — 즉시 중단")
             return
 
@@ -1752,7 +1825,7 @@ class SuspensionPidTunerApp:
 
             ready_to_step = (ctx["stable_since"] is not None and (now - ctx["stable_since"]) >= 0.40 and elapsed >= 0.60) or elapsed >= 2.6
             if ready_to_step:
-                step_tgt = choose_safe_step_target(pos_mm, ctx["step_mag"], ctx["prefer_dir"])
+                step_tgt = choose_safe_step_target(pos_mm, ctx["step_mag"], ctx["prefer_dir"], limits_mm=(lo_lim, hi_lim))
                 ctx["prefer_dir"] = -ctx["prefer_dir"]
                 ctx["step_target"] = step_tgt
                 ctx["step_start_tilt"] = tilt
@@ -1994,10 +2067,11 @@ class SuspensionPidTunerApp:
         rate = sample["rate"]
         pos_mm = sample["pos_mm"]
 
+        lo_lim, hi_lim = self._get_limits_mm()
         if abs(tilt) > 5.2:
             self.stop_k_scan(f"안전 각도 초과({tilt:+.2f}°) — 즉시 중단")
             return
-        if pos_mm <= -39.5 or pos_mm >= 26.0:
+        if pos_mm <= lo_lim + 2.3 or pos_mm >= hi_lim - 2.3:
             self.stop_k_scan(f"액추에이터 행정 한계 근접({pos_mm:+.1f}mm) — 즉시 중단")
             return
 
@@ -2052,11 +2126,11 @@ class SuspensionPidTunerApp:
         while ctx["queue"]:
             nxt_w = ctx["queue"][0]
             need_mm = abs(nxt_w - tgt) / 0.14 + 1.5
-            if nxt_w < tgt and (pos_mm - need_mm) <= -38.5:
+            if nxt_w < tgt and (pos_mm - need_mm) <= lo_lim + 3.0:
                 skipped = ctx["queue"].pop(0)
                 self._append_ai_log(f"  수축 한계 보호({pos_mm:+.1f}mm, 여유부족) → {skipped:+.1f}° 스텝 생략")
                 continue
-            if nxt_w > tgt and (pos_mm + need_mm) >= 24.5:
+            if nxt_w > tgt and (pos_mm + need_mm) >= hi_lim - 3.0:
                 skipped = ctx["queue"].pop(0)
                 self._append_ai_log(f"  신장 한계 보호({pos_mm:+.1f}mm, 여유부족) → {skipped:+.1f}° 스텝 생략")
                 continue

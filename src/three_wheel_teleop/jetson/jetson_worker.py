@@ -102,7 +102,7 @@ def read_suspension(susp_proc):
             "returncode": susp_proc.returncode,
             "pause_reason": f"Suspension process exited ({susp_proc.returncode})",
         }
-    return data if isinstance(data, dict) else {"phase": "connecting", "pause_reason": "Connecting to Arduino/IMU..."}
+    return data if isinstance(data, dict) else {"phase": "connecting", "pause_reason": "Connecting to Pico/IMU..."}
 
 
 def main():
@@ -275,13 +275,16 @@ def main():
                         require_susp_for_drive = bool(msg["require_susp_for_drive"])
                     last_cmd_time = now
                 elif mtype == "susp_calibrate":
+                    auto_home = bool(msg.get("auto_home", "retraction_mm" not in msg or "extension_mm" not in msg))
                     payload = {
                         "id": secrets.token_hex(12),
-                        "retraction_mm": float(msg["retraction_mm"]),
-                        "extension_mm": float(msg["extension_mm"]),
+                        "auto_home": auto_home,
                         "motor_power_on_confirmed": bool(msg.get("motor_power_on_confirmed")),
                         "physically_level_confirmed": bool(msg.get("physically_level_confirmed")),
                     }
+                    if not auto_home:
+                        payload["retraction_mm"] = float(msg["retraction_mm"])
+                        payload["extension_mm"] = float(msg["extension_mm"])
                     if msg.get("current_tilt_deg") is not None:
                         payload["current_tilt_deg"] = float(msg["current_tilt_deg"])
                     write_susp_request("CALIBRATE", payload)
@@ -292,8 +295,12 @@ def main():
                 elif mtype == "susp_invalidate":
                     write_susp_request("INVALIDATE", {})
                 elif mtype == "susp_speed":
-                    spd = max(5.0, min(60.0, float(msg["max_speed_mm_s"])))
+                    spd = max(5.0, min(35.2, float(msg["max_speed_mm_s"])))
                     write_susp_request("SPEED", {"max_speed_mm_s": spd})
+                elif mtype == "susp_feedback":
+                    mode = str(msg.get("mode", "auto")).strip().lower()
+                    if mode in ("auto", "encoder", "estimated"):
+                        write_susp_request("FEEDBACK", {"mode": mode})
 
             if stop_flag:
                 break
